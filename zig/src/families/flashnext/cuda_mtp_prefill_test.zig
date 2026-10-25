@@ -43,6 +43,17 @@ const CacheTri = struct {
     }
 
     pub fn attnFused(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+
+    // --kv-cache fp8's forms: these fixtures keep bf16 caches
+    pub fn attnPrepKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        return error.KvCacheFp8Unsupported;
+    }
+    pub fn attnChunksKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        return error.KvCacheFp8Unsupported;
+    }
+    pub fn attnFusedKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        return error.KvCacheFp8Unsupported;
+    }
 };
 
 fn cacheBuffer(driver: *cuda.Driver, bytes: []u8) cuda.DeviceBuffer {
@@ -106,6 +117,7 @@ test "Flash Next MTP lean prefill: cache bytes match while attention output pois
     p.seq.cap = 4;
     p.seq.media = null;
     p.seq.pg = .{};
+    p.seq.kv = .bf16;
     p.seq.scores = 0;
     p.seq.kc = &full_kcb;
     p.seq.vc = &full_vcb;
