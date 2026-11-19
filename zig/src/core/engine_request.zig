@@ -83,8 +83,8 @@ pub const Request = struct {
     memory_query: []const u32 = &.{},
     /// Leading prompt tokens to strip when memory fires (e.g. an empty template system header).
     memory_strip: u32 = 0,
-    /// TENSORFOLD_ABLATE_MODEL's request on an ``Info.ablate`` engine: its rows get the abliteration (``ablated``).
-    ablate: bool = false,
+    /// The identity the request named, 1..n in TENSORFOLD_IDENTITIES' order (``Info.identities``); 0: the stock model.
+    identity: u8 = 0,
 
     /// The cache-tenant identity: null for an unsalted request, the exact numeric salt otherwise.
     pub fn cacheSalt(r: *const Request) ?u64 {
@@ -101,12 +101,13 @@ pub const Request = struct {
         return r.embedding != null or r.readout != null;
     }
 
-    /// Asks for the abliteration, its states keyed apart: it never resumes a stock request's, nor a stock request its.
-    pub fn ablated(r: *Request, a: std.mem.Allocator) !void {
+    /// Names identity `id` (0: stays stock), its states keyed apart from the stock model's and every other identity's.
+    pub fn named(r: *Request, a: std.mem.Allocator, id: u8) !void {
+        if (id == 0) return;
         const key = try a.dupe(u32, r.cacheKey());
-        if (key.len > 0) key[0] = 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(0x61626c6174, std.mem.asBytes(&key[0])) & 0x7fff_ffff));
+        if (key.len > 0) key[0] = 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(0x61626c6174 + @as(u64, id), std.mem.asBytes(&key[0])) & 0x7fff_ffff));
         r.cache_key = key;
-        r.ablate = true;
+        r.identity = id;
     }
 
     /// The prompt length its kept states count as: its own, or for a warm pass the request whose reply it prefills.

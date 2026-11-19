@@ -2,6 +2,7 @@
 const std = @import("std");
 
 pub const proposal_score = @import("proposal_score.zig");
+pub const identities = @import("identities.zig");
 pub const proposal_head = @import("proposal_head.zig");
 pub const table = @import("table.zig");
 pub const allocate = @import("allocate.zig");

@@ -23,6 +23,7 @@ pub const Capability = enum {
     greedy_only,
     slide_conversations,
     folded_memory,
+    identities,
     vision,
     speech,
     embeddings,

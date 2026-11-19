@@ -112,7 +112,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .decode_spans = if (memory_active) &.{} else h.spans(r),
         .decide = r.decide,
         .untaught = r.untaught,
-        .ablate = r.ablate,
+        .identity = r.identity,
         .images = r.images,
         .audios = r.audios,
         .key = if (memory_active) &.{} else r.cache_key,

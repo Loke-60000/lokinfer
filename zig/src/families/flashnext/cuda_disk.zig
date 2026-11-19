@@ -102,7 +102,7 @@ pub fn View(comptime F: type) type {
             return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and st.kv == .bf16;
         }
 
-        /// What else the states depend on: whether the MTP head's rows are part of them, and TENSORFOLD_ABLATE's file.
+        /// What else the states depend on: whether the MTP head's rows are part of them, and the identities' files.
         pub fn facts(c: *const Target) [2]u64 {
             return .{ @intFromBool(c.head != null), if (c.engine.abl) |a| a.hash else 0 };
         }

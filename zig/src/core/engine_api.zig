@@ -1,6 +1,8 @@
 //! The engine a server drives (``Engine``), and ``LaneHost``: the lane core served on one thread, rounds left to it.
 const std = @import("std");
 const lanes = @import("lanes");
+/// The identities a server offers beside the stock model (the server and the engines both read the list).
+pub const identities = lanes.identities;
 const Allocator = std.mem.Allocator;
 pub const profile = @import("profile");
 pub const tfvideo = @import("tfvideo.zig");
@@ -195,8 +197,8 @@ pub const Info = struct {
     folded_memory: bool = false,
     /// Whether a request's caches fit beside the running streams' now (null: a free lane does); else it waits in order.
     admit: ?Admit = null,
-    /// The engine loaded TENSORFOLD_ABLATE and applies ``Request.ablate``.
-    ablate: bool = false,
+    /// The engine loaded TENSORFOLD_IDENTITIES and applies ``Request.identity``.
+    identities: bool = false,
     /// A byte budget each request promises its caches from as it is admitted (null: none); never beside `admit`.
     ledger: ?Ledger = null,
     /// --execution-witness: this engine's attestation of its supported path (null: an unsupported path).

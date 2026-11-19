@@ -59,8 +59,8 @@ pub const Config = struct {
     journal: ?*@import("request_journal.zig").Journal = null, // serve owns TENSORFOLD_REQUEST_JOURNAL
     /// TENSORFOLD_PHASE_METRICS=1: /metrics adds the queue phase's histogram; unset, its families are as before.
     phase_metrics: bool = false,
-    /// TENSORFOLD_ABLATE_MODEL: the model id whose requests get the abliteration (one of model_ids); null: none do.
-    ablate_model: ?[]const u8 = null,
+    /// TENSORFOLD_IDENTITIES' model ids in order (each in model_ids): a request naming the i-th gets identity i + 1.
+    identities: []const []const u8 = &.{},
     /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
     spark_stats: bool = false,
     /// Null keeps every reply identical to a server that has no compaction.

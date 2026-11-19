@@ -490,7 +490,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         .readouts = readouts,
         .text_generation = readouts == null, // a readout engine answers its readouts only (Clef's /v1/systemone)
         .witness = cuda_witness.source(h.witness),
-        .ablate = @hasField(@TypeOf(loaded), "ablate") and loaded.ablate,
+        .identities = @hasField(@TypeOf(loaded), "identities") and loaded.identities,
     }), .{ .ctx = loaded.ctx, .text = F.explain }, snaps.warmQuiet(F));
     opened = true;
     if (h.witness) |w| w.adopted = true;

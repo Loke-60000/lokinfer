@@ -135,7 +135,7 @@ pub const Engine = struct {
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
     /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
     kv: kv_format.Kv = .bf16,
-    abl: ?@import("cuda_ablate.zig").Ablation = null, // TENSORFOLD_ABLATE's directions, on the rows that ask
+    abl: ?@import("cuda_ablate.zig").Ablation = null, // TENSORFOLD_IDENTITIES' directions, on the rows naming one
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
@@ -520,13 +520,13 @@ pub const Seq = struct {
     cap: usize,
     /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
     untaught: bool = false,
-    ablate: bool = false, // its request asked for the abliteration (cuda_ablate.zig)
+    identity: u8 = 0, // the identity its request named, 0 none (cuda_ablate.zig)
     /// The format of kc and vc (the engine's --kv-cache).
     kv: kv_format.Kv = .bf16,
 
     /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
     pub fn view(s: *Seq, scores: u64) batch.SeqState {
-        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .kv = s.kv, .ablate = s.ablate };
+        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .kv = s.kv, .identity = s.identity };
     }
 
     /// The attention kernels' page argument (zero: contiguous caches).
