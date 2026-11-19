@@ -11,21 +11,32 @@
 //! (TF_FLASHNEXT_KV_PAGES: a page's slot holds its positions' key rows, then their value rows) and a shared round's lanes
 //! (flashnext_attn_lanes.cuh). This file holds the sizes and a CPU model of the arithmetic that the tests hold the CUDA
 //! formulas to.
+//!
+//! TF_FLASHNEXT_KV4 beside --kv-cache fp8 (mainFor) narrows rows to NVFP4 (cuda_kv4.zig, the _kv8v4 and _kv4 kernels):
+//!   values (Kv.fp8_nvfp4): the key rows above, R of the values in their s_v; values [cap, kv_heads, 144] NVFP4 rows;
+//!   all (Kv.nvfp4): keys [cap, kv_heads, 160] (an NVFP4 row, then the trailer: s_k, s_v, 8 zero bytes), values so.
+//! Per position and attention layer: 2,048 bytes bf16, 1,056 fp8, 832 fp8 keys with NVFP4 values, 608 NVFP4.
 
 const std = @import("std");
 const wt = @import("cuda_prompt_wt.zig");
+const kv4 = @import("cuda_kv4.zig");
 
 /// The attention caches' format of an engine; every sequence of it uses the same one, and every MTP head cache its
 /// own (headFor).
 pub const Kv = enum {
     bf16,
     fp8,
+    /// TF_FLASHNEXT_KV4=values: fp8 key rows, NVFP4 value rows.
+    fp8_nvfp4,
+    /// TF_FLASHNEXT_KV4=all: NVFP4 key and value rows.
+    nvfp4,
 
     /// Bytes one position's keys take in one attention layer (all KV heads).
     pub fn keyRow(kv: Kv) usize {
         return switch (kv) {
             .bf16 => wt.kv_heads * wt.head_dim * 2,
-            .fp8 => wt.kv_heads * key_stride,
+            .fp8, .fp8_nvfp4 => wt.kv_heads * key_stride,
+            .nvfp4 => wt.kv_heads * kv4.key_stride,
         };
     }
 
@@ -34,10 +45,21 @@ pub const Kv = enum {
         return switch (kv) {
             .bf16 => wt.kv_heads * wt.head_dim * 2,
             .fp8 => wt.kv_heads * wt.head_dim,
+            .fp8_nvfp4, .nvfp4 => wt.kv_heads * kv4.row,
         };
     }
 
-    /// Bytes one position's keys and values take in one attention layer: 2,048 bf16, 1,056 fp8.
+    /// What the startup line calls the caches.
+    pub fn caption(kv: Kv) []const u8 {
+        return switch (kv) {
+            .bf16 => "bf16",
+            .fp8 => "fp8",
+            .fp8_nvfp4 => "fp8 key and NVFP4 value",
+            .nvfp4 => "NVFP4",
+        };
+    }
+
+    /// Bytes one position's keys and values take in one attention layer: 2,048 bf16, 1,056 fp8, 832, 608.
     pub fn kvRow(kv: Kv) usize {
         return kv.keyRow() + kv.valueRow();
     }
@@ -48,9 +70,18 @@ pub const Kv = enum {
     }
 };
 
+/// The engine's caches' format: --kv-cache fp8 (`kv8`) and TF_FLASHNEXT_KV4 (`setting`): "values" or "all" NVFP4 rows.
+/// TF_FLASHNEXT_KV4 without --kv-cache fp8, or any other value, is refused (BadKv4).
+pub fn mainFor(kv8: bool, setting: ?[]const u8) !Kv {
+    const v = setting orelse return if (kv8) .fp8 else .bf16;
+    if (kv8 and std.mem.eql(u8, v, "values")) return .fp8_nvfp4;
+    if (kv8 and std.mem.eql(u8, v, "all")) return .nvfp4;
+    return error.BadKv4;
+}
+
 /// The MTP head's own cache's format under main caches in `main`, by TF_FLASHNEXT_HEAD_KV (`setting`): bf16 when unset.
 /// The head is one layer and its drafts are only proposals, but fp8 rows there cost it about a fifth of its accepted
-/// drafts, for (2,048 - 1,056) bytes a position saved; "fp8" keeps the head's cache in `main` too. A contiguous stream
+/// drafts, for (2,048 - 1,056) bytes a position saved; "fp8" keeps the head's cache in `main` too (NVFP4 under KV4). A contiguous stream
 /// within a twentieth of the full window keeps it in `main` all the same (cuda_mtp_draft.zig headFormat).
 pub fn headFor(main: Kv, setting: ?[]const u8) !Kv {
     const v = setting orelse return .bf16;
@@ -92,9 +123,14 @@ pub fn slotOf(pos: usize, head: usize) usize {
 /// The scale's biased exponent for a row whose largest magnitude is `amax`: ceil(log2 amax) + 127 - 8, held in 1..254
 /// (a zero row gets 2^-126 and zero codes). The CUDA kernels compute it on the float's bits just so.
 pub fn scaleExponent(amax: f32) u32 {
+    return exponentOf(amax, scale_shift);
+}
+
+/// ceil(log2 amax) + 127 - `shift`, held in 1..254: the biased exponent of 2^(ceil(log2 amax) - shift).
+pub fn exponentOf(amax: f32, shift: i32) u32 {
     const bits: u32 = @bitCast(amax);
     const e: i32 = @intCast(((bits >> 23) & 0xFF) + @intFromBool(bits & 0x7FFFFF != 0));
-    return @intCast(std.math.clamp(e - scale_shift, 1, 254));
+    return @intCast(std.math.clamp(e - shift, 1, 254));
 }
 
 /// 2^(ceil(log2 amax) - 8) and its reciprocal, both exact powers of two.
@@ -183,7 +219,93 @@ pub fn packRows(k: []const f32, v: []const f32, key_row: []u8, value_row: []u8) 
     @memset(key_row[value_scale_at + 4 ..], 0);
 }
 
+/// One position's rows for KV head values `k` and `v` in format `kv` (not bf16): the model the kernels write.
+pub fn packRowsFor(kv: Kv, k: []const f32, v: []const f32, key_row: []u8, value_row: []u8) void {
+    if (kv == .fp8) return packRows(k, v, key_row, value_row);
+    const at = key_row.len - key_trailer;
+    const sk = if (kv == .nvfp4) kv4.quantizeRow(k, key_row[0..at]) else quantizeRow(k, key_row[0..at]);
+    const sv = kv4.quantizeRow(v, value_row);
+    std.mem.writeInt(u32, key_row[at..][0..4], @bitCast(sk), .little);
+    std.mem.writeInt(u32, key_row[at + 4 ..][0..4], @bitCast(sv), .little);
+    @memset(key_row[at + 8 ..], 0);
+}
+
+/// A position's key and value rows in format `kv` (not bf16) to the bf16 values the attention tiles hold.
+pub fn unpackRowsFor(kv: Kv, key_row: []const u8, value_row: []const u8, k: []f32, v: []f32) void {
+    const at = key_row.len - key_trailer;
+    const sk: f32 = @bitCast(std.mem.readInt(u32, key_row[at..][0..4], .little));
+    const sv: f32 = @bitCast(std.mem.readInt(u32, key_row[at + 4 ..][0..4], .little));
+    if (kv == .nvfp4) kv4.dequantizeRow(key_row[0..at], sk, k) else dequantizeRow(key_row[0..at], sk, k);
+    if (kv == .fp8) dequantizeRow(value_row, sv, v) else kv4.dequantizeRow(value_row, sv, v);
+}
+
 // ---- tests -----------------------------------------------------------------------------------------------------
+
+test {
+    _ = kv4;
+}
+
+test "NVFP4 rows: 832 bytes a position and layer with fp8 keys, 608 with NVFP4 keys; 13 layers 14,976 and 12,064" {
+    try std.testing.expectEqual(@as(usize, 2 * 272 + 2 * 144), Kv.fp8_nvfp4.kvRow());
+    try std.testing.expectEqual(@as(usize, 2 * 160 + 2 * 144), Kv.nvfp4.kvRow());
+    try std.testing.expectEqual(Kv.fp8.keyRow(), Kv.fp8_nvfp4.keyRow());
+    const pooled = wt.index_dim * 2 / wt.index_ratio;
+    try std.testing.expectEqual(@as(usize, 14976), 13 * (Kv.fp8_nvfp4.position() + pooled));
+    try std.testing.expectEqual(@as(usize, 12064), 13 * (Kv.nvfp4.position() + pooled));
+    // the MTP head's cache in bf16 beside them (TF_FLASHNEXT_HEAD_KV unset)
+    try std.testing.expectEqual(@as(usize, 16192), 12 * (Kv.fp8_nvfp4.position() + pooled) + Kv.bf16.position() + pooled);
+    try std.testing.expectEqual(@as(usize, 13504), 12 * (Kv.nvfp4.position() + pooled) + Kv.bf16.position() + pooled);
+}
+
+test "TF_FLASHNEXT_KV4: values or all beside --kv-cache fp8; unset keeps the format; anything else refused" {
+    try std.testing.expectEqual(Kv.bf16, try mainFor(false, null));
+    try std.testing.expectEqual(Kv.fp8, try mainFor(true, null));
+    try std.testing.expectEqual(Kv.fp8_nvfp4, try mainFor(true, "values"));
+    try std.testing.expectEqual(Kv.nvfp4, try mainFor(true, "all"));
+    for ([_][]const u8{ "values", "all", "" }) |v| try std.testing.expectError(error.BadKv4, mainFor(false, v));
+    for ([_][]const u8{ "", "1", "fp4", "ALL", "keys", "values,all" }) |v| try std.testing.expectError(error.BadKv4, mainFor(true, v));
+    // the MTP head stays bf16 unless TF_FLASHNEXT_HEAD_KV=fp8 puts it in the main format
+    for ([_]Kv{ .fp8_nvfp4, .nvfp4 }) |main| {
+        try std.testing.expectEqual(Kv.bf16, try headFor(main, null));
+        try std.testing.expectEqual(main, try headFor(main, "fp8"));
+    }
+}
+
+test "a position's rows in each narrow format: the trailer's scales, zero tail, and the model's round trip" {
+    var prng = std.Random.DefaultPrng.init(0x6b7638);
+    const r = prng.random();
+    var k: [wt.head_dim]f32 = undefined;
+    var v: [wt.head_dim]f32 = undefined;
+    for (&k, &v) |*a, *b| {
+        a.* = roundBf16((r.float(f32) * 2 - 1) * 3);
+        b.* = roundBf16((r.float(f32) * 2 - 1) * 0.02);
+    }
+    var av: f32 = 0;
+    for (v) |x| av = @max(av, @abs(x));
+    var kb: [wt.head_dim]f32 = undefined;
+    var vb: [wt.head_dim]f32 = undefined;
+    inline for (.{ Kv.fp8, Kv.fp8_nvfp4, Kv.nvfp4 }) |kv| {
+        var key_row: [kv.keyRow() / wt.kv_heads]u8 = @splat(0xAA);
+        var value_row: [kv.valueRow() / wt.kv_heads]u8 = undefined;
+        packRowsFor(kv, &k, &v, &key_row, &value_row);
+        for (key_row[key_row.len - 8 ..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+        // R of the values in s_v: 2^(ceil(log2 amax) - 8) for fp8 rows, - 11 for NVFP4 ones
+        const sv: f32 = @bitCast(std.mem.readInt(u32, key_row[key_row.len - 12 ..][0..4], .little));
+        try std.testing.expectEqual(@as(f32, @bitCast(exponentOf(av, if (kv == .fp8) scale_shift else kv4.row_shift) << 23)), sv);
+        unpackRowsFor(kv, &key_row, &value_row, &kb, &vb);
+        for (k, kb, v, vb) |a, b, c, d| { // within a code step of the block's largest value (6 s R <= 9/8 of it)
+            try std.testing.expect(@abs(a - b) <= 3.0 / 4.0 and @abs(c - d) <= 0.02 / 4.0);
+            try std.testing.expectEqual(b, roundBf16(b));
+            try std.testing.expectEqual(d, roundBf16(d));
+        }
+        if (kv == .fp8_nvfp4) { // the key codes and s_k are fp8's exactly
+            var kr: [key_stride]u8 = undefined;
+            var vr: [wt.head_dim]u8 = undefined;
+            packRows(&k, &v, &kr, &vr);
+            try std.testing.expectEqualSlices(u8, kr[0..value_scale_at], key_row[0..value_scale_at]);
+        }
+    }
+}
 
 /// The code of the e4m3 value nearest `a` (a >= 0, below 448), the even code on a tie, by looking at every code.
 fn nearest(a: f32) u8 {

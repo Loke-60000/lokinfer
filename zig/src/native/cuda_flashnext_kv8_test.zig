@@ -91,3 +91,22 @@ test "the MTP head's cache stays bf16 under fp8 main caches while the stream fit
     while (mtp.headFormat(.fp8, cap, full, draft_ids, chunk, .full) == .fp8) cap -= 1024;
     try std.testing.expect(cap * 20 > full * 18);
 }
+
+test "TF_FLASHNEXT_KV4 at the window: NVFP4 values save 224 bytes a position and layer, NVFP4 keys and values 448" {
+    const f8 = flashnext.lanes_load.streamBytes(.fp8, window, draft_ids, chunk, false);
+    const values = flashnext.lanes_load.streamBytes(.fp8_nvfp4, window, draft_ids, chunk, false);
+    const all = flashnext.lanes_load.streamBytes(.nvfp4, window, draft_ids, chunk, false);
+    // a stream is charged its 12 layers and the head's cache in the main format (the head takes bf16 when it fits)
+    try std.testing.expectEqual(@as(usize, 13 * window * (1056 - 832)), f8 - values);
+    try std.testing.expectEqual(@as(usize, 13 * window * (1056 - 608)), f8 - all);
+    // full-window streams the Spark's 24.36 GiB admits: never fewer as the rows narrow, more with NVFP4 keys and values
+    const n8 = try memory.admit(room(24.36), f8, 0, 16, false);
+    const nv = try memory.admit(room(24.36), values, 0, 16, false);
+    const na = try memory.admit(room(24.36), all, 0, 16, false);
+    try std.testing.expect(n8 <= nv and nv <= na and n8 < na);
+    // TF_FLASHNEXT_KV4 needs --kv-cache fp8; values and all name the two formats
+    const kv = flashnext.kv_format;
+    try std.testing.expectEqual(kv.Kv.fp8_nvfp4, try kv.mainFor(true, "values"));
+    try std.testing.expectEqual(kv.Kv.nvfp4, try kv.mainFor(true, "all"));
+    try std.testing.expectError(error.BadKv4, kv.mainFor(false, "all"));
+}

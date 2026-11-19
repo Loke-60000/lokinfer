@@ -7,7 +7,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
-        error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported, error.BadHeadKv => explain(err),
+        error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported, error.BadHeadKv, error.BadKv4 => explain(err),
         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
         error.IdentitiesNeedOneRank, error.IdentitiesMalformed, error.IdentitiesDuplicate, error.IdentitiesTooMany => explain(err),
         error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
@@ -33,6 +33,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",
         error.UnsupportedLearningFormat => "--slide requires the affine 4-bit group-32 single-rank Flash Next checkpoint",
         error.BadHeadKv => "TF_FLASHNEXT_HEAD_KV takes bf16 (the MTP head's own cache in bf16, the default) or fp8 (in the --kv-cache format)",
+        error.BadKv4 => "TF_FLASHNEXT_KV4 takes values (NVFP4 value rows) or all (NVFP4 keys too) beside --kv-cache fp8: unset it, or serve with --kv-cache fp8",
         error.Fp8KvUnsupported => "--kv-cache fp8 runs on Flash Next's own glue on one rank: serve it without --tp, --slide or TENSORFOLD_CUDA_KERNELS, or without --kv-cache fp8",
         error.TrainingOnCapturedGlue => "--slide trains on Flash Next's own glue: serve it without TENSORFOLD_CUDA_KERNELS",
         error.IdentitiesNeedOneRank => "TENSORFOLD_IDENTITIES (or TENSORFOLD_ABLATE_MODEL) applies on one rank: serve them without --tp, or unset them",
@@ -49,6 +50,8 @@ test "--tp refusals at load are worded, and a request's words stay out of a load
         try t.expect(open(e) != null);
     try t.expectEqualStrings(explain(error.UnsupportedLearningFormat).?, open(error.UnsupportedLearningFormat).?);
     try t.expectEqualStrings(explain(error.Fp8KvUnsupported).?, open(error.Fp8KvUnsupported).?);
+    try t.expectStringStartsWith(open(error.BadKv4).?, "TF_FLASHNEXT_KV4");
+    try t.expectStringStartsWith(open(error.BadHeadKv).?, "TF_FLASHNEXT_HEAD_KV");
     // generic errors other load paths raise at one GPU too, and a request's out-of-memory, keep cuda.zig's own words
     for ([_]anyerror{ error.UnsupportedQuantization, error.BadRank, error.OutOfDeviceMemory, error.PromptTooLong }) |e|
         try t.expect(open(e) == null);

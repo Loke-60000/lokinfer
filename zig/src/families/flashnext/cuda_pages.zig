@@ -208,6 +208,24 @@ test "blank TF_FLASHNEXT_KV_PAGE_TEST: unset, empty or whitespace-only text read
     try t.expectEqual(@as(usize, 8), try pageTest());
 }
 
+test "NVFP4 pages (TF_FLASHNEXT_KV4): 544- or 320-byte key rows, then 288-byte value rows, 16-byte aligned" {
+    const t = 16;
+    try std.testing.expectEqual(t * 544, offset(.fp8_nvfp4, t, 0, .value));
+    try std.testing.expectEqual(t * (544 + 288), offset(.fp8_nvfp4, t, 0, .index));
+    try std.testing.expectEqual(t * 320, offset(.nvfp4, t, 0, .value));
+    try std.testing.expectEqual(t * (320 + 288), offset(.nvfp4, t, 0, .index));
+    try std.testing.expectEqual(t * wt.attn_n * (1056 - 608), pageBytes(.fp8, t) - pageBytes(.nvfp4, t));
+    var ids = [_]u32{ 1, 0 };
+    for ([_]Kv{ .fp8_nvfp4, .nvfp4 }) |kv| {
+        const p: Paged = .{ .base = 0, .table = .{ .d = undefined, .ptr = 0x100, .len = 0, .borrowed = true }, .ids = &ids, .tokens = t, .kv = kv, .head = .bf16 };
+        const page = pageBytesOf(kv, t, .bf16);
+        try std.testing.expectEqual(@as(usize, 0), page % 16);
+        try std.testing.expectEqual(@as(i64, @intCast(page / 2)), p.pg().ps);
+        try std.testing.expectEqual(page + offset(kv, t, 2, .value) + 3 * 288, p.rowAt(2, .value, 3));
+        try std.testing.expectEqual(wt.attn_n * layerBytes(kv, t) + t * 1024, p.at(wt.attn_n, .value));
+    }
+}
+
 test "a pool's page with the MTP head's cache in bf16 after twelve fp8 layers: its share and rows in bf16" {
     const t = 16;
     var ids = [_]u32{ 1, 0 };

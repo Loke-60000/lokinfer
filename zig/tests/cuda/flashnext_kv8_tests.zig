@@ -1,7 +1,7 @@
 //! --kv-cache fp8 on the device: the quantizing write (fn_attn_prep_kv8) against cuda_kv.zig's model of the format, the
 //! widening reads (fn_attn_chunks_kv8, fn_attn_fused_kv8) against the bf16 kernels run on the dequantized rows, and the
 //! paged (TF_FLASHNEXT_KV_PAGES) and one-launch lanes (TF_FLASHNEXT_ATTN_LANES) forms against the contiguous fp8 ones,
-//! byte for byte.
+//! byte for byte; `runKv4` the same over TF_FLASHNEXT_KV4's NVFP4 rows (the _kv8v4 and _kv4 kernels, cuda_kv4.zig).
 const std = @import("std");
 const cuda = @import("cuda");
 const flash = @import("flashnext");
@@ -23,12 +23,19 @@ const eps: f32 = 1e-6;
 const cap = 3072;
 const idw = 2052;
 const nch = 5;
-const key_stride = kvf.key_stride;
-const key_row = kvf.Kv.fp8.keyRow();
-const value_row = kvf.Kv.fp8.valueRow();
+const Kv = kvf.Kv;
 /// The paged checks' positions a page: no 512-key chunk divides it.
 const ptok = 48;
-const page_bytes = ptok * (key_row + value_row + index_dim * 2) + ptok / 4 * index_dim * 2;
+
+/// A page's bytes in format `kv`: its positions' key rows, value rows, indexer keys, then pooled rows.
+fn pageBytes(kv: Kv) usize {
+    return ptok * (kv.keyRow() + kv.valueRow() + index_dim * 2) + ptok / 4 * index_dim * 2;
+}
+
+/// A check's name with its format's in front.
+fn label(r: *Rig, kv: Kv, what: []const u8) []const u8 {
+    return std.fmt.allocPrint(r.a, "{s} {s}", .{ @tagName(kv), what }) catch what;
+}
 
 fn inverse(r: *Rig) ![]f32 {
     const inv = try r.a.alloc(f32, half);
@@ -40,10 +47,11 @@ fn f32of(h: u16) f32 {
     return @floatCast(bf(h));
 }
 
-/// Reversed pages of `ptok` positions for `cap` positions: the device table and the host ids.
+/// Reversed pages of `ptok` positions for `cap` positions: the device table and the host ids, pages of `page` bytes.
 const Pages = struct {
     ids: []i32,
     table: u64,
+    page: usize = 0,
 
     fn init(r: *Rig) !Pages {
         const ids = try r.a.alloc(i32, cap / ptok);
@@ -51,19 +59,30 @@ const Pages = struct {
         return .{ .ids = ids, .table = try r.dev(std.mem.sliceAsBytes(ids)) };
     }
 
+    fn of(p: Pages, kv: Kv) Pages {
+        var q = p;
+        q.page = pageBytes(kv);
+        return q;
+    }
+
     fn pg(p: Pages) flash.Pg {
-        return .{ .pt = p.table, .ps = page_bytes / 2, .ptok = ptok };
+        return .{ .pt = p.table, .ps = @intCast(p.page / 2), .ptok = ptok };
     }
 
     /// Byte offset of position `pos`'s row of `row` bytes in a page part starting `part` bytes into the page.
     fn at(p: Pages, pos: usize, part: usize, row: usize) usize {
-        return @as(usize, @intCast(p.ids[pos / ptok])) * page_bytes + part + pos % ptok * row;
+        return @as(usize, @intCast(p.ids[pos / ptok])) * p.page + part + pos % ptok * row;
     }
 };
 
 /// The write: the bf16 kernel's key and value rows through the model must be the fp8 kernel's bytes, and everything else it writes
 /// (queries, indexer queries and keys) the bf16 kernel's bytes; the paged write the contiguous one's rows.
 fn prep(r: *Rig, g: *const flash.Glue, pages: Pages) !void {
+    const kv = g.narrow;
+    const key_row = kv.keyRow();
+    const value_row = kv.valueRow();
+    const ks = key_row / kv_heads;
+    const vs = value_row / kv_heads;
     const rows = 17;
     const pos0 = 700;
     const p = r.bfs(rows * proj_n, 2);
@@ -94,9 +113,9 @@ fn prep(r: *Rig, g: *const flash.Glue, pages: Pages) !void {
     const ikc_8 = try r.out(cap * index_dim * 2);
     try g.attnPrepKv8(r.s, dp, dpos, dqw, dkw, diw, dinv, q_8, kc_8, vc_8, iq_8, ikc_8, eps, rows, .full, .{});
 
-    try r.sameRows("fp8 prep queries", u16, q_8, try r.back(u16, q_b, rows * q_heads * head_dim));
-    try r.sameRows("fp8 prep indexer queries", u16, iq_8, try r.back(u16, iq_b, rows * index_heads * index_dim));
-    try r.sameRows("fp8 prep indexer keys", u16, ikc_8 + pos0 * index_dim * 2, (try r.back(u16, ikc_b, cap * index_dim))[pos0 * index_dim ..][0 .. rows * index_dim]);
+    try r.sameRows(label(r, kv, "prep queries"), u16, q_8, try r.back(u16, q_b, rows * q_heads * head_dim));
+    try r.sameRows(label(r, kv, "prep indexer queries"), u16, iq_8, try r.back(u16, iq_b, rows * index_heads * index_dim));
+    try r.sameRows(label(r, kv, "prep indexer keys"), u16, ikc_8 + pos0 * index_dim * 2, (try r.back(u16, ikc_b, cap * index_dim))[pos0 * index_dim ..][0 .. rows * index_dim]);
 
     const kb = try r.back(u16, kc_b, cap * kv_heads * head_dim);
     const vb = try r.back(u16, vc_b, cap * kv_heads * head_dim);
@@ -104,7 +123,7 @@ fn prep(r: *Rig, g: *const flash.Glue, pages: Pages) !void {
     const v8 = try r.back(u8, vc_8, cap * value_row);
     var k: [head_dim]f32 = undefined;
     var v: [head_dim]f32 = undefined;
-    var want_k: [key_stride]u8 = undefined;
+    var want_k: [kvf.key_stride]u8 = undefined;
     var want_v: [head_dim]u8 = undefined;
     for (0..rows) |row| for (0..kv_heads) |h| {
         const slot = kvf.slotOf(pos0 + row, h);
@@ -112,28 +131,28 @@ fn prep(r: *Rig, g: *const flash.Glue, pages: Pages) !void {
             a.* = f32of(kb[slot * head_dim + d]);
             b.* = f32of(vb[slot * head_dim + d]);
         }
-        kvf.packRows(&k, &v, &want_k, &want_v);
-        try check.sameBytes("fp8 prep key row (codes, scales, zero tail)", k8[kvf.keyRowAt(slot)..][0..key_stride], &want_k);
-        try check.sameBytes("fp8 prep value row", v8[kvf.valueRowAt(slot)..][0..head_dim], &want_v);
+        kvf.packRowsFor(kv, &k, &v, want_k[0..ks], want_v[0..vs]);
+        try check.sameBytes(label(r, kv, "prep key row (codes, scales, zero tail)"), k8[slot * ks ..][0..ks], want_k[0..ks]);
+        try check.sameBytes(label(r, kv, "prep value row"), v8[slot * vs ..][0..vs], want_v[0..vs]);
     };
     // positions the launch did not write stay as filled
-    try check.expect(k8[kvf.keyRowAt(kvf.slotOf(pos0 - 1, 1))] == 0xff and v8[kvf.valueRowAt(kvf.slotOf(pos0 + rows, 0))] == 0xff, "fp8 prep writes only its rows' positions", .{});
-    // the zero value row of row 1: zero codes and the smallest scale
+    try check.expect(k8[kvf.slotOf(pos0 - 1, 1) * ks] == 0xff and v8[kvf.slotOf(pos0 + rows, 0) * vs] == 0xff, "{s} prep writes only its rows' positions", .{@tagName(kv)});
+    // the zero value row of row 1: zero codes (and block scales) and the smallest scale
     const zero_slot = kvf.slotOf(pos0 + 1, 0);
-    for (v8[kvf.valueRowAt(zero_slot)..][0..head_dim]) |c| try check.expect(c == 0, "a zero value row has zero codes", .{});
-    const sv: f32 = @bitCast(std.mem.readInt(u32, k8[kvf.keyRowAt(zero_slot) + kvf.value_scale_at ..][0..4], .little));
+    for (v8[zero_slot * vs ..][0..vs]) |c| try check.expect(c == 0, "a zero value row has zero codes", .{});
+    const sv: f32 = @bitCast(std.mem.readInt(u32, k8[zero_slot * ks + ks - 12 ..][0..4], .little));
     try check.expect(sv == 0x1p-126, "a zero value row's scale is 2^-126", .{});
 
     // the paged write: each position's rows where its page keeps them, the same bytes
-    const arena = try r.out(pages.ids.len * page_bytes);
+    const arena = try r.out(pages.ids.len * pages.page);
     const q_p = try r.out(rows * q_heads * head_dim * 2);
     const iq_p = try r.out(rows * index_heads * index_dim * 2);
     try g.attnPrepKv8(r.s, dp, dpos, dqw, dkw, diw, dinv, q_p, arena, arena + ptok * key_row, iq_p, arena + ptok * (key_row + value_row), eps, rows, .full, pages.pg());
-    try r.sameRows("fp8 paged prep queries", u16, q_p, try r.back(u16, q_8, rows * q_heads * head_dim));
-    const paged = try r.back(u8, arena, pages.ids.len * page_bytes);
+    try r.sameRows(label(r, kv, "paged prep queries"), u16, q_p, try r.back(u16, q_8, rows * q_heads * head_dim));
+    const paged = try r.back(u8, arena, pages.ids.len * pages.page);
     for (pos0..pos0 + rows) |pos| {
-        try check.sameBytes("fp8 paged prep key rows", paged[pages.at(pos, 0, key_row)..][0..key_row], k8[pos * key_row ..][0..key_row]);
-        try check.sameBytes("fp8 paged prep value rows", paged[pages.at(pos, ptok * key_row, value_row)..][0..value_row], v8[pos * value_row ..][0..value_row]);
+        try check.sameBytes(label(r, kv, "paged prep key rows"), paged[pages.at(pos, 0, key_row)..][0..key_row], k8[pos * key_row ..][0..key_row]);
+        try check.sameBytes(label(r, kv, "paged prep value rows"), paged[pages.at(pos, ptok * key_row, value_row)..][0..value_row], v8[pos * value_row ..][0..value_row]);
     }
 }
 
@@ -145,30 +164,32 @@ const Cache = struct {
     vcd: []u16,
 };
 
-fn cache(r: *Rig) !Cache {
+fn cache(r: *Rig, kv: Kv) !Cache {
     const slots = cap * kv_heads;
+    const ks = kv.keyRow() / kv_heads;
+    const vs = kv.valueRow() / kv_heads;
     const c: Cache = .{
-        .kc8 = try r.a.alloc(u8, slots * key_stride),
-        .vc8 = try r.a.alloc(u8, slots * head_dim),
+        .kc8 = try r.a.alloc(u8, slots * ks),
+        .vc8 = try r.a.alloc(u8, slots * vs),
         .kcd = try r.a.alloc(u16, slots * head_dim),
         .vcd = try r.a.alloc(u16, slots * head_dim),
     };
     var k: [head_dim]f32 = undefined;
     var v: [head_dim]f32 = undefined;
-    var back: [head_dim]f32 = undefined;
+    var kd: [head_dim]f32 = undefined;
+    var vd: [head_dim]f32 = undefined;
     for (0..slots) |slot| {
         const size = std.math.ldexp(@as(f32, 1.0), @as(i32, @intCast(slot * 7 % 9)) - 4);
         for (&k, &v) |*a, *b| {
             a.* = @floatCast(bf(rig.bf16(@floatCast((r.rng.float(f32) * 2 - 1) * size))));
             b.* = @floatCast(bf(rig.bf16(@floatCast((r.rng.float(f32) * 2 - 1) * size * 0.5))));
         }
-        const kr = c.kc8[slot * key_stride ..][0..key_stride];
-        const vr = c.vc8[slot * head_dim ..][0..head_dim];
-        kvf.packRows(&k, &v, kr, vr);
-        kvf.dequantizeRow(kr[0..head_dim], @bitCast(std.mem.readInt(u32, kr[kvf.key_scale_at..][0..4], .little)), &back);
-        for (back, c.kcd[slot * head_dim ..][0..head_dim]) |a, *o| o.* = rig.bf16(a);
-        kvf.dequantizeRow(vr, @bitCast(std.mem.readInt(u32, kr[kvf.value_scale_at..][0..4], .little)), &back);
-        for (back, c.vcd[slot * head_dim ..][0..head_dim]) |a, *o| o.* = rig.bf16(a);
+        const kr = c.kc8[slot * ks ..][0..ks];
+        const vr = c.vc8[slot * vs ..][0..vs];
+        kvf.packRowsFor(kv, &k, &v, kr, vr);
+        kvf.unpackRowsFor(kv, kr, vr, &kd, &vd);
+        for (kd, c.kcd[slot * head_dim ..][0..head_dim]) |a, *o| o.* = rig.bf16(a);
+        for (vd, c.vcd[slot * head_dim ..][0..head_dim]) |a, *o| o.* = rig.bf16(a);
     }
     return c;
 }
@@ -192,6 +213,9 @@ fn rowsOf(r: *Rig, pos0: usize, rows: usize, sparse: bool) !Rows {
 /// (the bf16 side reads ahead for up to 16 rows, one tile at a time past that), and the fused prompt launch; then the paged fp8
 /// launches against the contiguous fp8 ones.
 fn attention(r: *Rig, g: *const flash.Glue, c: Cache, pages: Pages, sparse: bool) !void {
+    const kv = g.narrow;
+    const key_row = kv.keyRow();
+    const value_row = kv.valueRow();
     const counts = [_]usize{ 1, 3, 20 };
     const rows = counts[counts.len - 1];
     const pos0: usize = if (sparse) 2600 else 1100;
@@ -204,7 +228,7 @@ fn attention(r: *Rig, g: *const flash.Glue, c: Cache, pages: Pages, sparse: bool
     const dvcd = try r.dev(std.mem.sliceAsBytes(c.vcd));
     const dpos = try r.dev(std.mem.sliceAsBytes(&[_]i32{ @intCast(pos0), 0, 0, 0 }));
     // the same rows on reversed pages
-    const host = try r.a.alloc(u8, pages.ids.len * page_bytes);
+    const host = try r.a.alloc(u8, pages.ids.len * pages.page);
     @memset(host, 0xff);
     for (0..cap) |pos| {
         @memcpy(host[pages.at(pos, 0, key_row)..][0..key_row], c.kc8[pos * key_row ..][0..key_row]);
@@ -214,8 +238,8 @@ fn attention(r: *Rig, g: *const flash.Glue, c: Cache, pages: Pages, sparse: bool
     const po = try r.out(rows * nch * q_heads * head_dim * 4);
     const pm = try r.out(rows * nch * q_heads * 4);
     const pl = try r.out(rows * nch * q_heads * 4);
-    const name = if (sparse) "fp8 attention sparse" else "fp8 attention dense";
-    const paged_name = if (sparse) "fp8 paged attention sparse" else "fp8 paged attention dense";
+    const name = label(r, kv, if (sparse) "attention sparse" else "attention dense");
+    const paged_name = label(r, kv, if (sparse) "paged attention sparse" else "paged attention dense");
     for (counts) |m| {
         const chunks = if (sparse) (idw + 511) / 512 else (pos0 + m + 511) / 512;
         const want = try r.out(m * q_heads * head_dim * 2);
@@ -236,15 +260,16 @@ fn attention(r: *Rig, g: *const flash.Glue, c: Cache, pages: Pages, sparse: bool
     const got = try r.out(rows * q_heads * head_dim * 2);
     try g.attnFusedKv8(r.s, dq, dkc8, dvc8, dpos, got, sel.ids, sel.nk, sel.spr, rows, .full, .{});
     const fp8 = try r.back(u16, got, rows * q_heads * head_dim);
-    try r.sameRows(if (sparse) "fp8 attention sparse fused" else "fp8 attention dense fused", u16, want, fp8);
+    try r.sameRows(label(r, kv, if (sparse) "attention sparse fused" else "attention dense fused"), u16, want, fp8);
     const paged = try r.out(rows * q_heads * head_dim * 2);
     try g.attnFusedKv8(r.s, dq, arena, arena + ptok * key_row, dpos, paged, sel.ids, sel.nk, sel.spr, rows, .full, pages.pg());
-    try r.sameRows(if (sparse) "fp8 paged attention sparse fused" else "fp8 paged attention dense fused", u16, paged, fp8);
+    try r.sameRows(label(r, kv, if (sparse) "paged attention sparse fused" else "paged attention dense fused"), u16, paged, fp8);
 }
 
 /// A shared round's two lanes (a dense and a sparse stream) in one launch a kernel against a launch a lane: the prep's rows
 /// and the attention's outputs, byte for byte.
 fn lanes(r: *Rig, g: *const flash.Glue, c: Cache) !void {
+    const kv = g.narrow;
     const lane_pos = [2]usize{ 1100, 2600 };
     const lane_rows = [2]usize{ 3, 5 };
     const rows = lane_rows[0] + lane_rows[1];
@@ -281,11 +306,11 @@ fn lanes(r: *Rig, g: *const flash.Glue, c: Cache) !void {
         try g.attnPrepKv8(r.s, dp + row0 * proj_n * 2, dpos + 16 * i, dqw, dkw, diw, dinv, q_1 + row0 * q_heads * head_dim * 2, x[0], x[1], iq_1 + row0 * index_heads * index_dim * 2, x[2], eps, lane_rows[i], .full, .{});
         row0 += lane_rows[i];
     }
-    try r.sameRows("fp8 lanes prep queries", u16, q_l, try r.back(u16, q_1, rows * q_heads * head_dim));
-    try r.sameRows("fp8 lanes prep indexer queries", u16, iq_l, try r.back(u16, iq_1, rows * index_heads * index_dim));
+    try r.sameRows(label(r, kv, "lanes prep queries"), u16, q_l, try r.back(u16, q_1, rows * q_heads * head_dim));
+    try r.sameRows(label(r, kv, "lanes prep indexer queries"), u16, iq_l, try r.back(u16, iq_1, rows * index_heads * index_dim));
     for (0..2) |i| {
-        try r.sameRows("fp8 lanes prep key rows", u8, caches[0][i][0], try r.back(u8, caches[1][i][0], cap * key_row));
-        try r.sameRows("fp8 lanes prep value rows", u8, caches[0][i][1], try r.back(u8, caches[1][i][1], cap * value_row));
+        try r.sameRows(label(r, kv, "lanes prep key rows"), u8, caches[0][i][0], try r.back(u8, caches[1][i][0], cap * kv.keyRow()));
+        try r.sameRows(label(r, kv, "lanes prep value rows"), u8, caches[0][i][1], try r.back(u8, caches[1][i][1], cap * kv.valueRow()));
     }
     // attention over each lane's keys: the dense lane's every key, the sparse lane's picks
     const a = try rowsOf(r, lane_pos[0], lane_rows[0], false);
@@ -313,22 +338,22 @@ fn lanes(r: *Rig, g: *const flash.Glue, c: Cache) !void {
         try g.attnMerge(r.s, po, pm, pl, dpos + 16 * i, want + row0 * q_heads * head_dim * 2, nk + row0 * 4, spr + row0 * 4, lane_rows[i], .full, true);
         row0 += lane_rows[i];
     }
-    try r.sameRows("fp8 lanes attention", u16, got, try r.back(u16, want, rows * q_heads * head_dim));
+    try r.sameRows(label(r, kv, "lanes attention"), u16, got, try r.back(u16, want, rows * q_heads * head_dim));
 }
 
-/// The MTP head's own cache in bf16 on a pool's pages beside twelve fp8 layers (cuda_pages.zig Paged.head): the bf16
+/// The MTP head's own cache in bf16 on a pool's pages beside twelve narrow layers (the glue's) (cuda_pages.zig Paged.head): the bf16
 /// kernels through the mixed page's table and stride, at the head's layer, write and read what they do on contiguous rows.
 fn headPages(r: *Rig, g: *const flash.Glue, pages: Pages, c: Cache) !void {
     const layout = flash.pages;
     const kv_b = kvf.Kv.bf16.keyRow();
-    const page = layout.pageBytesOf(.fp8, ptok, .bf16);
-    const p: layout.Paged = .{ .base = 0, .table = undefined, .ids = &.{}, .tokens = ptok, .kv = .fp8, .head = .bf16 };
+    const page = layout.pageBytesOf(g.narrow, ptok, .bf16);
+    const p: layout.Paged = .{ .base = 0, .table = undefined, .ids = &.{}, .tokens = ptok, .kv = g.narrow, .head = .bf16 };
     // the head's layer follows the model's: pageBytes counts the model's alone
-    const attn_n = layout.pageBytes(.fp8, ptok) / layout.layerBytes(.fp8, ptok);
+    const attn_n = layout.pageBytes(g.narrow, ptok) / layout.layerBytes(g.narrow, ptok);
     const key_at = p.at(attn_n, .key);
     const value_at = p.at(attn_n, .value);
     const index_at = p.at(attn_n, .index);
-    try check.expect(key_at == layout.pageBytes(.fp8, ptok), "the head's share starts after the model's layers", .{});
+    try check.expect(key_at == layout.pageBytes(g.narrow, ptok), "the head's share starts after the model's layers", .{});
     try check.expect(value_at - key_at == ptok * kv_b and index_at - value_at == ptok * kv_b, "the head's share of a page holds bf16 rows", .{});
     const pg: flash.Pg = .{ .pt = pages.table, .ps = @intCast(page / 2), .ptok = ptok };
     const at = struct {
@@ -413,12 +438,33 @@ pub fn run(gpu: check.Gpu) !void {
     defer r.deinit();
     var g = try flash.Glue.load(gpu.d);
     defer g.deinit();
-    const pages = try Pages.init(&r);
-    try prep(&r, &g, pages);
-    const c = try cache(&r);
-    try attention(&r, &g, c, pages, false);
-    try attention(&r, &g, c, pages, true);
-    try lanes(&r, &g, c);
-    try headPages(&r, &g, pages, c);
+    try format(&r, &g, try Pages.init(&r));
     check.pass("flashnext-kv8: the quantizing write equals the format's model byte for byte; the widening reads equal the bf16 kernels on the dequantized rows, dense and sparse, chunked and fused; paged and one-launch lanes equal the contiguous fp8 launches; the MTP head's bf16 share of an fp8 pool page equals contiguous bf16", .{});
+}
+
+/// One narrow format (the glue's): the write, the reads (contiguous, paged, lanes), and the MTP head's bf16 share of a page.
+fn format(r: *Rig, g: *const flash.Glue, all: Pages) !void {
+    const pages = all.of(g.narrow);
+    try prep(r, g, pages);
+    const c = try cache(r, g.narrow);
+    try attention(r, g, c, pages, false);
+    try attention(r, g, c, pages, true);
+    try lanes(r, g, c);
+    try headPages(r, g, pages, c);
+}
+
+/// `run` over TF_FLASHNEXT_KV4's rows: values (fp8 keys, NVFP4 values) and all (NVFP4 keys and values).
+pub fn runKv4(gpu: check.Gpu) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpu.gpa);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(62);
+    var r = try Rig.init(gpu, arena.allocator(), prng.random());
+    defer r.deinit();
+    const pages = try Pages.init(&r);
+    for ([_]Kv{ .fp8_nvfp4, .nvfp4 }) |kv| {
+        var g = try flash.Glue.loadFor(gpu.d, kv);
+        defer g.deinit();
+        try format(&r, &g, pages);
+    }
+    check.pass("flashnext-kv4: for fp8 keys with NVFP4 values and for NVFP4 keys and values, the quantizing write equals cuda_kv4.zig's model byte for byte; the widening reads equal the bf16 kernels on the dequantized rows, dense and sparse, chunked and fused; paged and one-launch lanes equal the contiguous launches; the MTP head's bf16 page share beside them equals contiguous bf16", .{});
 }

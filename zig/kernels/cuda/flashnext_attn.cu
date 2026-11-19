@@ -61,10 +61,11 @@ __device__ __forceinline__ float block_max(float v, float* scratch) {
 
 // The scale's biased exponent, 1 to 254 (a zero row gets 2^-126): cuda_kv.zig scaleExponent. The scale is 2^(e - 127), its
 // reciprocal 2^(127 - e), the float with biased exponent 254 - e; both exact.
+template <int SHIFT = 8>
 __device__ __forceinline__ int kv8_exponent(float amax) {
     const unsigned bits = __float_as_uint(amax);
     const int e = static_cast<int>((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-    return min(max(e - 8, 1), 254);
+    return min(max(e - SHIFT, 1), 254);
 }
 
 // x (already times the reciprocal scale) to its e4m3 code: nearest, ties to even, saturating at 448 (cuda_kv.zig encode).
@@ -72,15 +73,69 @@ __device__ __forceinline__ unsigned char kv8_code(float x) {
     return static_cast<unsigned char>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
 }
 
+// An e4m3 code's value (exact).
+__device__ __forceinline__ float kv8_value(unsigned c) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(c), __NV_E4M3)));
+}
+
+// TF_FLASHNEXT_KV4 (cuda_kv4.zig): KV 2 keeps the fp8 key rows and makes the value rows NVFP4 (R of the values in s_v),
+// KV 3 makes both NVFP4. A row of R4 bytes: HD E2M1 codes two a byte (the even value low), then HD / 16 e4m3 scales.
+constexpr int R4 = HD / 2 + HD / 16;
+
+// Thread d's value x of an NVFP4 row (cuda_kv4.zig quantizeRow): R = 2^(ceil(log2 amax) - 11), the block scale the
+// least e4m3 s with 6 s >= bmax / R (nothing saturates), the code nearest |x| / R / s, ties to even. Returns R's exponent.
+__device__ __forceinline__ int kv4_store(unsigned char* __restrict__ row, float x, float* scratch) {
+    const int d = threadIdx.x;
+    float bm = fmaxf(fabsf(x), 0.0f);  // a NaN drops out
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, o));
+    const int e = kv8_exponent<11>(block_max(bm, scratch));
+    const float inv = __uint_as_float(static_cast<unsigned>(254 - e) << 23);
+    const float a = __fmul_rn(bm, inv);
+    unsigned c = kv8_code(__fdiv_rn(a, 6.0f));
+    if (__fmul_rn(kv8_value(c), 6.0f) < a) c = min(c + 1u, 0x7Eu);
+    const float s = kv8_value(c);
+    const float y = s > 0.0f ? __fdiv_rn(__fmul_rn(fabsf(x), inv), s) : 0.0f;
+    unsigned q = (y > 0.25f) + (y >= 0.75f) + (y > 1.25f) + (y >= 1.75f) + (y > 2.5f) + (y >= 3.5f) + (y > 5.0f);
+    q |= (__float_as_uint(x) >> 28) & 8u;
+    const unsigned odd = __shfl_down_sync(0xffffffffu, q, 1);
+    if ((d & 1) == 0) row[d >> 1] = static_cast<unsigned char>(q | odd << 4);
+    if ((d & 15) == 0) row[HD / 2 + (d >> 4)] = static_cast<unsigned char>(c);
+    return e;
+}
+
+// Eight E2M1 codes (a word, the first low) as the e4m3 codes of their values (two words): 0, .5, 1, 1.5, 2, 3, 4, 6.
+__device__ __forceinline__ uint2 kv4_e4m3(uint32_t w) {
+    const auto sign = [](uint32_t h) { return ((h & 0x8u) << 4) | ((h & 0x80u) << 8) | ((h & 0x800u) << 12) | ((h & 0x8000u) << 16); };
+    return make_uint2(__byte_perm(0x3C383000u, 0x4C484440u, w & 0x7777u) | sign(w & 0xFFFFu),
+                      __byte_perm(0x3C383000u, 0x4C484440u, (w >> 16) & 0x7777u) | sign(w >> 16));
+}
+
 // A position's KV head: key k and value v (bf16 values as floats) of thread d of HD to codes, and the two scales (thread 0).
+// KV 2 and 3: the rows of cuda_kv4.zig, the two R in the key row's trailer just so.
+template <int KV = 1>
 __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsigned char* __restrict__ VC, long long slot, float k,
                                           float v, float* scratch) {
     const int d = threadIdx.x;
-    const int ek = kv8_exponent(block_max(fabsf(k), scratch));
-    const int ev = kv8_exponent(block_max(fabsf(v), scratch));
-    KC[slot * KS + d] = kv8_code(__fmul_rn(k, __uint_as_float(static_cast<unsigned>(254 - ek) << 23)));
-    VC[slot * HD + d] = kv8_code(__fmul_rn(v, __uint_as_float(static_cast<unsigned>(254 - ev) << 23)));
-    if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
+    if constexpr (KV == 1) {
+        const int ek = kv8_exponent(block_max(fabsf(k), scratch));
+        const int ev = kv8_exponent(block_max(fabsf(v), scratch));
+        KC[slot * KS + d] = kv8_code(__fmul_rn(k, __uint_as_float(static_cast<unsigned>(254 - ek) << 23)));
+        VC[slot * HD + d] = kv8_code(__fmul_rn(v, __uint_as_float(static_cast<unsigned>(254 - ev) << 23)));
+        if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
+    } else {
+        constexpr int KST = KV == 3 ? R4 + 16 : KS;
+        unsigned char* krow = KC + slot * KST;
+        int ek;
+        if constexpr (KV == 3) {
+            ek = kv4_store(krow, k, scratch);
+        } else {
+            ek = kv8_exponent(block_max(fabsf(k), scratch));
+            krow[d] = kv8_code(__fmul_rn(k, __uint_as_float(static_cast<unsigned>(254 - ek) << 23)));
+        }
+        const int ev = kv4_store(VC + slot * R4, v, scratch);
+        if (d == 0) *reinterpret_cast<uint4*>(krow + KST - 16) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
+    }
 }
 
 // Bytes from a paged fp8 cache's page-0 slot to position p's page (0 contiguous), and p's row within it.
@@ -120,8 +175,9 @@ __device__ __forceinline__ int media_pos(int pos, int d, int half, const int* ro
 }
 
 // glue._attn_prep (text positions, bf16 cache), program (row, head): heads normed, rounded, roped, rounded, stored.
-// KV8: the cache is cuda_kv.zig's fp8 rows (KC and VC are bytes there); the KV head's program quantizes its key and value.
-template <bool PAGED, bool KV8 = false>
+// KV 1: the cache is cuda_kv.zig's fp8 rows (KC and VC are bytes there), 2 and 3 its NVFP4 ones (TF_FLASHNEXT_KV4); the
+// KV head's program quantizes its key and value.
+template <bool PAGED, int KV = 0>
 __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
                                                                const float* __restrict__ QW, const float* __restrict__ KW,
                                                                const float* __restrict__ IW, const float* __restrict__ INV,
@@ -155,9 +211,9 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
     } else if (!index) {
         const __nv_bfloat16 v = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
-        if constexpr (KV8) {
+        if constexpr (KV != 0) {
             const long long page = kv8_page<PAGED>(pg, pos);
-            kv8_store(reinterpret_cast<unsigned char*>(KC) + page, reinterpret_cast<unsigned char*>(VC) + page,
+            kv8_store<KV>(reinterpret_cast<unsigned char*>(KC) + page, reinterpret_cast<unsigned char*>(VC) + page,
                       kv8_row<PAGED>(pg, pos) * NKV + head - NQ, bf(out), bf(v), scratch);
         } else {
             const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
@@ -222,7 +278,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_kv8(const __nv_bf
                                                                unsigned char* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
                                                                int NI, int IHD, int HALF) {
-    fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0, 0, Pg{});
+    fn_attn_prep_body<false, 1>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0, 0, Pg{});
 }
 
 extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media_kv8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
@@ -232,7 +288,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media_kv8(const _
                                                                unsigned char* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
                                                                int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
-    fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n, delta, Pg{});
+    fn_attn_prep_body<false, 1>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n, delta, Pg{});
 }
 
 // fn_attn_prep_kv8 and fn_attn_prep_media_kv8 through a stream's page table: KC and VC are its arena's fp8 slot in
@@ -243,7 +299,7 @@ extern "C" __global__ void __launch_bounds__(256)
                            __nv_bfloat16* __restrict__ Q, unsigned char* __restrict__ KC, unsigned char* __restrict__ VC,
                            __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
                            int NKV, int NI, int IHD, int HALF, Pg pg) {
-    fn_attn_prep_body<true, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC),
+    fn_attn_prep_body<true, 1>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC),
                                   reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr,
                                   0, 0, pg);
 }
@@ -255,7 +311,7 @@ extern "C" __global__ void __launch_bounds__(256)
                                  unsigned char* __restrict__ KC, unsigned char* __restrict__ VC,
                                  __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
                                  int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) {
-    fn_attn_prep_body<true, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC),
+    fn_attn_prep_body<true, 1>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC),
                                   reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3,
                                   n, delta, pg);
 }
@@ -365,16 +421,18 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
 }
 
 // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
-// KV8 (ONE only, contiguous or PAGED): KC and VC are cuda_kv.zig's fp8 rows; a tile's codes are widened to bf16 (times each
-// key's scale, exact) into the same shared rows, so everything after the loads is the bf16 kernel's, on the dequantized
+// KV (ONE only, contiguous or PAGED): KC and VC are cuda_kv.zig's fp8 rows (1) or NVFP4 ones (2, 3); a tile's codes are
+// widened to bf16 (exact) into the same shared rows, so everything after the loads is the bf16 kernel's, on the dequantized
 // keys and values.
-template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool KV8 = false>
+template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, int KV = 0>
 __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                             float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
                                             const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
                                             int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA,
                                             Pg pg = {}) {
+    constexpr bool KV8 = KV != 0;
+    constexpr int KST = KV == 3 ? R4 + 16 : KS, VST = KV >= 2 ? R4 : HD;  // a key row's and a value row's bytes
     static_assert(!KV8 || ONE, "fp8 rows are staged one buffer at a time");
     static_assert(!KV8 || TK * (HD / 16) == 4 * 128, "fp8 rows: four register items a thread and tile");
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -436,9 +494,23 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             float sc = 0.0f;
             if (key >= 0) {
                 const long long page = kv8_page<PAGED>(pg, key), slot = kv8_row<PAGED>(pg, key) * HK + hk;
-                const unsigned char* krow = kc + page + slot * KS;
-                w = *reinterpret_cast<const uint4*>((pass == 0 ? krow : vc + page + slot * HD) + 16 * cc16);
-                sc = *reinterpret_cast<const float*>(krow + HD + 4 * pass);
+                if constexpr (KV == 1) {
+                    const unsigned char* krow = kc + page + slot * KS;
+                    w = *reinterpret_cast<const uint4*>((pass == 0 ? krow : vc + page + slot * HD) + 16 * cc16);
+                    sc = *reinterpret_cast<const float*>(krow + HD + 4 * pass);
+                } else {                                   // NVFP4 rows: 16 codes and their block's scale times R
+                    const unsigned char* krow = kc + page + slot * KST;
+                    const unsigned char* row = pass == 0 ? krow : vc + page + slot * VST;
+                    const float r = *reinterpret_cast<const float*>(krow + KST - 16 + 4 * pass);
+                    if (pass == 1 || KV == 3) {
+                        const uint2 c = *reinterpret_cast<const uint2*>(row + 8 * cc16);
+                        w = make_uint4(c.x, c.y, 0u, 0u);
+                        sc = __fmul_rn(kv8_value(row[HD / 2 + cc16]), r);
+                    } else {
+                        w = *reinterpret_cast<const uint4*>(row + 16 * cc16);
+                        sc = r;
+                    }
+                }
             }
             if (pass == 0) { raw_k[i] = w; raw_sk[i] = sc; } else { raw_v[i] = w; raw_sv[i] = sc; }
         }
@@ -450,8 +522,14 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             const int e = threadIdx.x + i * 128, k = e / (HD / 16), cc16 = e % (HD / 16);
             const uint4 w = pass == 0 ? raw_k[i] : raw_v[i];
             const float sc = pass == 0 ? raw_sk[i] : raw_sv[i];
-            *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16]) = kv8_widen8(w.x, w.y, sc);
-            *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16 + 8]) = kv8_widen8(w.z, w.w, sc);
+            if (KV >= 2 && (pass == 1 || KV == 3)) {         // NVFP4: the 16 codes as e4m3 ones, then fp8's widening
+                const uint2 lo = kv4_e4m3(w.x), hi = kv4_e4m3(w.y);
+                *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16]) = kv8_widen8(lo.x, lo.y, sc);
+                *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16 + 8]) = kv8_widen8(hi.x, hi.y, sc);
+            } else {
+                *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16]) = kv8_widen8(w.x, w.y, sc);
+                *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16 + 8]) = kv8_widen8(w.z, w.w, sc);
+            }
         }
     };
     // a tile's key ids (-1 past the context)
@@ -688,7 +766,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_kv8(const __nv_
                                                                      const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                      const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
                                                                      float SCALE, int IDW, int QSA) {
-    attn_chunks<1, true, false, false, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0, PO, PM, PL,
+    attn_chunks<1, true, false, false, 1>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0, PO, PM, PL,
                                       IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
@@ -698,7 +776,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_fused_kv8(const __nv_b
                                                                     float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                     const int* __restrict__ SPR, int H, int HK, int G, int CH,
                                                                     float SCALE, int IDW, int QSA) {
-    attn_chunks<1, true, true, false, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0, OUT, nullptr,
+    attn_chunks<1, true, true, false, 1>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0, OUT, nullptr,
                                      nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
 }
 
@@ -709,7 +787,7 @@ extern "C" __global__ void __launch_bounds__(128)
                              float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
                              const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
                              int NCH, float SCALE, int IDW, int QSA, Pg pg) {
-    attn_chunks<1, true, false, true, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC),
+    attn_chunks<1, true, false, true, 1>(Q, reinterpret_cast<const __nv_bfloat16*>(KC),
                                             reinterpret_cast<const __nv_bfloat16*>(VC), POS0, PO, PM, PL, IDS, NKR, SPR, H,
                                             HK, G, CH, NCH, SCALE, IDW, QSA, pg);
 }
@@ -719,7 +797,7 @@ extern "C" __global__ void __launch_bounds__(128)
                             const unsigned char* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ OUT,
                             const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
                             int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
-    attn_chunks<1, true, true, true, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC),
+    attn_chunks<1, true, true, true, 1>(Q, reinterpret_cast<const __nv_bfloat16*>(KC),
                                            reinterpret_cast<const __nv_bfloat16*>(VC), POS0, OUT, nullptr, nullptr, IDS, NKR,
                                            SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
 }
@@ -813,3 +891,4 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 #include "flashnext_attn_lanes.cuh"
+#include "flashnext_attn_kv4.cuh"

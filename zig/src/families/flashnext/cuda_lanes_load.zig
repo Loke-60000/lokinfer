@@ -25,7 +25,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
     const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
-    _ = try @import("cuda_mtp_draft.zig").headSetting(if (o.kv8) .fp8 else .bf16); // TF_FLASHNEXT_HEAD_KV, likewise
+    // the caches' format (TF_FLASHNEXT_KV4: NVFP4 rows beside --kv-cache fp8) and the MTP head's (TF_FLASHNEXT_HEAD_KV), likewise
+    const kv = try @import("cuda_kv.zig").mainFor(o.kv8, if (std.c.getenv("TF_FLASHNEXT_KV4")) |v| std.mem.span(v) else null);
+    _ = try @import("cuda_mtp_draft.zig").headSetting(kv);
     const checked = try config.read(gpa, io, dir);
     const mode = checked.mode;
     if (captured != null and !@import("cuda_widths.zig").capturedServes(checked.widths)) {
@@ -55,7 +57,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.parts.on = try @import("sys").environment.read(bool, "TF_FLASHNEXT_LANE_PARTS", true);
     own.stream = try cuda.Stream.init(driver, true);
     errdefer own.stream.deinit();
-    own.glue = try Glue.load(driver);
+    own.glue = try Glue.loadFor(driver, kv);
     errdefer own.glue.deinit();
     // a captured set replaces our glue, for comparison, when it holds every entry point this engine launches
     if (captured) |kernels| own.set = try F.comparison(gpa, io, driver, ctx, kernels, o.drafts);
@@ -77,7 +79,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank);
     errdefer own.engine.deinit();
     own.engine.chunk = chunk;
-    own.engine.kv = if (o.kv8) .fp8 else .bf16;
+    own.engine.kv = kv;
+    if (kv == .fp8_nvfp4 or kv == .nvfp4) std.log.info("flashnext: {s} caches (TF_FLASHNEXT_KV4), {d} bytes a position and attention layer", .{ kv.caption(), kv.kvRow() });
     if (own.ranks) |r| {
         r.engine = own.engine;
         own.engine.collective = &r.collective;
@@ -90,7 +93,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         if (own.set != null) return error.VisionCapturedSetUnsupported;
         own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
         own.engine.image_factory = own.vision;
-        if (o.kv8) {
+        if (kv != .bf16) {
             own.vision.?.prep8 = own.glue.f.prep_media_kv8;
             own.vision.?.prep8_paged = own.glue.f.prep_media_paged_kv8;
         }
@@ -132,7 +135,6 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.lanes = .empty;
     own.next = 0;
     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
-    const kv = own.engine.kv;
     const own_seq_bytes = try prompt.seqBytesPagedFor(kv, window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
     var stream_bytes = own_seq_bytes;
     if (own.head) |h| {
@@ -165,6 +167,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .own_glue = own.set == null,
         .follow = if (o.rank != 0) F.follow else null,
         .identities = own.engine.abl != null,
+        .kv_caches = if (kv == .bf16) null else kv.caption(),
     };
 }
 

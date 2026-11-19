@@ -23,10 +23,10 @@ pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.con
 
 /// A key row and a value row of one position at heads `h` in format `kv` (--kv-cache fp8: whole heads, cuda_kv.zig).
 fn keyRow(h: Heads, kv: Kv) usize {
-    return if (kv == .fp8) kv.keyRow() else h.kvRow();
+    return if (kv != .bf16) kv.keyRow() else h.kvRow();
 }
 fn valueRow(h: Heads, kv: Kv) usize {
-    return if (kv == .fp8) kv.valueRow() else h.kvRow();
+    return if (kv != .bf16) kv.valueRow() else h.kvRow();
 }
 
 /// One attention cache's first `at` key, value and indexer-key rows at heads `h`, and the pooled blocks they complete.
@@ -276,6 +276,18 @@ test "an fp8 state takes 1,056 + 256 bytes a layer and token, its head's cache t
     try std.testing.expectEqual(@as(usize, 2 * 512), ob.p[7].row);
     // the in-pass marks' n-gram tail sits after the fp8 rows
     try std.testing.expectEqual(@as(u64, bytesKv(8, .full, .fp8, null) - tail_bytes), layout.tail(8, .fp8));
+}
+
+test "an NVFP4 state (TF_FLASHNEXT_KV4): 832 or 608 + 256 bytes a layer and token, the head's in bf16" {
+    for ([_]Kv{ .fp8_nvfp4, .nvfp4 }, [_]usize{ 832, 608 }) |kv, row| for ([_]usize{ 0, 1, 4, 513, 262144 }) |at| {
+        try std.testing.expectEqual(at * 12 * (1056 - row), bytesKv(at, .full, .fp8, .bf16) - bytesKv(at, .full, kv, .bf16));
+        var n: usize = 0;
+        const o = orderKv(at, .full, kv, .bf16);
+        for (o.p[0..o.len]) |p| n += p.layers * p.n;
+        try std.testing.expectEqual(bytesKv(at, .full, kv, .bf16), n);
+        try std.testing.expectEqual(kv.valueRow(), o.p[3].row);
+        try std.testing.expectEqual(Kv.bf16.valueRow(), o.p[8].row);
+    };
 }
 
 test "a state of one cache format restores into no sequence of the other" {

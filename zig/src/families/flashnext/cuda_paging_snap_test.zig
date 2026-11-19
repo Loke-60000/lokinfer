@@ -79,7 +79,7 @@ const Fixture = struct {
 };
 
 test "paged snapshots: save and restore keep contiguous order across partial shuffled pages, bf16 or fp8 rows" {
-    for ([_]Kv{ .bf16, .fp8 }) |kv| try shuffled(kv);
+    for (std.enums.values(Kv)) |kv| try shuffled(kv);
 }
 
 fn shuffled(kv: Kv) !void {
@@ -157,8 +157,8 @@ test "paged snapshots: drop requires context proof when its stream wait fails" {
 }
 
 test "paged snapshots: the pooled MTP head occupies the thirteenth layer with the same logical byte order" {
-    // the head's rows in bf16 beside bf16 or fp8 layers, and in fp8 beside fp8 (TF_FLASHNEXT_HEAD_KV=fp8)
-    for ([_][2]Kv{ .{ .bf16, .bf16 }, .{ .fp8, .bf16 }, .{ .fp8, .fp8 } }) |kvs| try pooledHead(kvs[0], kvs[1]);
+    // the head's rows in bf16 beside bf16, fp8 or NVFP4 layers, and in their format (TF_FLASHNEXT_HEAD_KV=fp8)
+    for ([_][2]Kv{ .{ .bf16, .bf16 }, .{ .fp8, .bf16 }, .{ .fp8, .fp8 }, .{ .fp8_nvfp4, .bf16 }, .{ .nvfp4, .bf16 }, .{ .nvfp4, .nvfp4 } }) |kvs| try pooledHead(kvs[0], kvs[1]);
 }
 
 fn pooledHead(kv: Kv, head_kv: Kv) !void {

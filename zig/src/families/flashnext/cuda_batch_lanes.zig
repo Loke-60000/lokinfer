@@ -65,7 +65,7 @@ pub fn putLane(tab: []u8, i: usize, row0: usize, pos: usize, rows: usize) void {
 }
 
 /// Whether a round's `n` rows take attn: 2 to 32 lanes of decode rows, text on contiguous whole-head caches of one format
-/// (bf16 or --kv-cache fp8: an MTP head's own cache may be bf16 beside fp8 ones), our glue.
+/// (bf16 or narrow: an MTP head's own cache may be bf16 beside fp8 or NVFP4 ones), our glue.
 pub fn useAttn(pass: anytype, n: usize) bool {
     if (comptime !@hasDecl(@TypeOf(pass.tri), "lanesGlue")) return false;
     if (!attnLanesOn() or pass.lanes.len < 2 or pass.lanes.len > lanes_n or n > att_rows) return false;
@@ -114,9 +114,9 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
     // one stride for every lane's rows of the engine's block scores (reserved for the longest cache)
     const nb = state.scoreStride(cap);
     const scores = pass.lanes[0].seq.scores;
-    // every lane's caches in one format (useAttn): fp8 ones take the _kv8 kernels
-    const fp8 = pass.lanes[0].seq.kv == .fp8;
-    if (fp8) {
+    // every lane's caches in one format (useAttn): narrow ones (--kv-cache fp8, TF_FLASHNEXT_KV4) take the glue's narrow kernels
+    const narrow = pass.lanes[0].seq.kv != .bf16;
+    if (narrow) {
         try g.attnPrepLanesKv8(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
     } else try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
     try g.qsaPoolLanes(pass.stream, lp, li, lw.ik_scale.ptr, s.inv, wt.eps, pass.lanes.len, max_rows);
@@ -124,7 +124,7 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
     var a: cuda.Args = .{};
     inline for (.{ scores, li, s.qids, s.qnk, s.qspr, cint(nb), cint(wt.index_idw), cint(wt.index_top), cint(wt.index_ratio) }) |v| a.add(v);
     try cuda.launch.launch(pass.k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, pass.stream, &a);
-    if (fp8) {
+    if (narrow) {
         try g.attnChunksLanesKv8(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
     } else try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
     try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, wt.kv_heads);
