@@ -144,7 +144,7 @@ pub fn Kept(comptime F: type) type {
             return .{ .hash = std.hash.Wyhash.hash(0x666e, bytes), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
         }
 
-        /// What else the states depend on: whether the MTP head's rows are part of them, and TENSORFOLD_ABLATE's file.
+        /// What else the states depend on: whether the MTP head's rows are part of them, and the identities' files.
         pub fn facts(target: *anyopaque) [2]u64 {
             return .{ @intFromBool(of(target).head != null), if (of(target).engine.abl) |a| a.hash else 0 };
         }

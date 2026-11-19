@@ -321,7 +321,7 @@ pub const Scratch = struct {
     hc_part_bytes: usize = 0,
     inv: u64 = 0,
     dummy: u64 = 0,
-    who: u64 = 0, // each row's abliteration [cap] i32, set where a row's request asks (cuda_ablate.zig)
+    who: u64 = 0, // each row's identity [cap] i32 when one of the pass's rows names one (cuda_ablate.zig)
     /// Pinned host copies of what a pass uploads (ids, positions, n-gram rows and sums), owned until the copies land.
     host: ?cuda.HostBuffer = null,
     /// The uploads from `host` and the event recorded after a pass's last one: the next pass waits before writing it.
@@ -534,7 +534,7 @@ pub const SeqState = struct {
     pg: @import("cuda_glue.zig").Pg = .{},
     /// The format of kc and vc (cuda_kv.zig): bf16 rows, or --kv-cache fp8's codes and scales.
     kv: @import("cuda_kv.zig").Kv = .bf16,
-    ablate: bool = false, // the request asked for the abliteration (cuda_ablate.zig)
+    identity: u8 = 0, // the identity its request named, 0 none (cuda_ablate.zig)
 };
 
 pub const scoreStride = sizes.scoreStride;
@@ -556,7 +556,7 @@ pub const Model = struct {
     ngram: *const ple.Ngram,
     /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
     pocket: ?MoeAdd = null,
-    abl: ?*const @import("cuda_ablate.zig").Ablation = null, // TENSORFOLD_ABLATE's directions (the engine owns them)
+    abl: ?*const @import("cuda_ablate.zig").Ablation = null, // TENSORFOLD_IDENTITIES' directions (the engine owns them)
 };
 
 /// The rows' n-gram embeddings, gathered on a host thread while the GPU embeds and runs layer 0.

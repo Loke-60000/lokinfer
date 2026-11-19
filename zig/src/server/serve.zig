@@ -154,14 +154,21 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             if (std.mem.eql(u8, seen, id)) break;
         } else ids.append(a, id) catch return 1;
     };
-    // the abliterated id is a model of its own: never the served name or an alias, whose requests stay stock
-    const ablate_model = std.mem.trim(u8, env(s, "TENSORFOLD_ABLATE_MODEL") orelse "", " \t\r\n");
-    if (ablate_model.len > 0) for (ids.items) |seen| {
-        if (std.mem.eql(u8, seen, ablate_model)) {
-            std.debug.print("tensorfold: TENSORFOLD_ABLATE_MODEL={s} is --name or an --alias; give the abliterated model an id of its own\n", .{seen});
+    var named: [api.identities.max]api.identities.Identity = undefined;
+    const listed = api.identities.list(env(s, "TENSORFOLD_IDENTITIES"), env(s, "TENSORFOLD_ABLATE"), env(s, "TENSORFOLD_ABLATE_MODEL"), &named) catch |e| {
+        std.debug.print("tensorfold: TENSORFOLD_IDENTITIES: {s} (id=path entries apart by commas or newlines, each id once, at most {d})\n", .{ @errorName(e), api.identities.max });
+        return 1;
+    };
+    var identity_ids: [api.identities.max][]const u8 = undefined;
+    // an identity is a model of its own: never the served name or an alias, whose requests stay stock
+    for (listed, 0..) |ident, i| {
+        for (ids.items) |seen| if (std.mem.eql(u8, seen, ident.id)) {
+            std.debug.print("tensorfold: identity {s} is --name or an --alias; give it an id of its own\n", .{seen});
             return 1;
-        }
-    } else ids.append(a, ablate_model) catch return 1;
+        };
+        identity_ids[i] = ident.id;
+    }
+    ids.appendSlice(a, identity_ids[0..listed.len]) catch return 1;
     var bad_id: []const u8 = "";
     const backgrounds = namedBackgrounds(a, args.name_priority, ids.items, &bad_id) catch |err| switch (err) {
         error.OutOfMemory => return 1,
@@ -219,7 +226,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .sse_keepalive_s = keepalive_s,
         .request_log = env(s, "TENSORFOLD_REQUEST_LOG"),
         .phase_metrics = if (env(s, "TENSORFOLD_PHASE_METRICS")) |v| std.mem.eql(u8, v, "1") else false,
-        .ablate_model = if (ablate_model.len > 0) ablate_model else null,
+        .identities = identity_ids[0..listed.len],
         .spark_stats = spark_stats,
         .dashboard = args.dashboard,
         .compact_at = if (args.compact_auto) .{ .auto = {} } else if (args.compact_fraction) |f| .{ .fraction = f } else null,
@@ -255,10 +262,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: {s} is not supported by this native engine\n", .{if (args.loop_guard_stop) "--loop-guard-stop" else "--loop-guard"});
         return 2;
     }
-    if (srv.config.ablate_model) |m| if (!srv.info.ablate) {
-        std.debug.print("tensorfold: TENSORFOLD_ABLATE_MODEL={s} needs TENSORFOLD_ABLATE and an engine that applies it\n", .{m});
+    if (srv.config.identities.len > 0 and !srv.info.identities) {
+        std.debug.print("tensorfold: TENSORFOLD_IDENTITIES needs an engine that loads and applies them\n", .{});
         return 2;
-    };
+    }
     if (raiseOpenFileLimit()) |r| log.line("open-file limit raised: soft {d} -> {d}", .{ r[0], r[1] });
     const lis = (if (args.unix_socket) |path| openUnix(a, path) else openTcp(io, args)) orelse return 1;
     installSignals(store.enabled());

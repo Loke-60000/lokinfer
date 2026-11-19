@@ -1,9 +1,16 @@
-// Abliterates a writer's rows (cuda_ablate.zig): y0[r] -= sum_j lam[j] (R_j . y[r]) R_j; rows whose who is 0 stay.
+// Abliterates a writer's rows (cuda_ablate.zig): y0[r] -= sum_j lam[j] (R_j . y[r]) R_j by row r's identity who[r].
 extern "C" __global__ void __launch_bounds__(256) fn_ablate_rows(float* __restrict__ y, long long row_stride,
                                                                  long long slice_stride, int slices,
-                                                                 const int* __restrict__ who, const float* __restrict__ R,
-                                                                 const float* __restrict__ lam, int d, int k) {
-    if (who[blockIdx.x] == 0) return;
+                                                                 const int* __restrict__ who, const float* __restrict__ table,
+                                                                 const int* __restrict__ meta, int stride, int kind, int layer,
+                                                                 int d) {
+    // identity 0 is the stock model; `meta` holds an identity's k and first layer, its table block R then the lams
+    const int id = who[blockIdx.x];
+    if (id == 0) return;
+    const int k = meta[2 * (id - 1)];
+    if (layer < meta[2 * (id - 1) + 1]) return;
+    const float* __restrict__ R = table + static_cast<long long>(id - 1) * stride;
+    const float* __restrict__ lam = R + k * d + kind * k;
     float* row = y + static_cast<long long>(blockIdx.x) * row_stride;
     // y[r] is the slices' sum; the dots reduce in a fixed order (columns, warp tree, warps), whatever the batch
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};

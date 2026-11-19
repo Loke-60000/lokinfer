@@ -98,7 +98,7 @@ pub fn Namespace(comptime Tri: type) type {
             follow: ?*const fn (*anyopaque) anyerror!void = null,
             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
             layout: ?@import("core").kv_pool.Layout = null,
-            ablate: bool = false, // TENSORFOLD_ABLATE loaded: a request may ask for the abliteration
+            identities: bool = false, // TENSORFOLD_IDENTITIES loaded: a request may name one
         };
 
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
@@ -307,7 +307,7 @@ pub fn Namespace(comptime Tri: type) type {
                 self.kv.opened(from);
                 const l = gop.value_ptr;
                 l.seq.untaught = s.untaught;
-                l.seq.ablate = s.ablate;
+                l.seq.identity = s.identity;
                 errdefer {
                     dropLane(self, l);
                     self.lanes.removeByPtr(gop.key_ptr);

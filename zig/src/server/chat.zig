@@ -192,7 +192,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .images = rendered.images,
         .cache_key = rendered.cache_key,
     };
-    if (@import("server.zig").asksAblation(srv.config, f)) try request.ablated(a);
+    try request.named(a, @import("server.zig").identityOf(srv.config, f));
     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
     server_mod.nameStructure(input.format, &request);
     errdefer srv.release(false, request);

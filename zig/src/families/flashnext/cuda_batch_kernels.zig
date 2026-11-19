@@ -94,7 +94,7 @@ pub const Kernels = struct {
     /// Each sparse row's top blocks (attention._select / _select_tiles), native.
     select: cuda.Function,
     select_lanes: cuda.Function,
-    ablate: cuda.Function, // an asking row's writer outputs corrected (cuda_ablate.zig)
+    ablate: cuda.Function, // writer outputs corrected by each row's identity (cuda_ablate.zig)
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
