@@ -138,8 +138,8 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
                 // the same bytes in the same order as a contiguous cache's, a run a page
                 const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
                 const at_layer = if (head) wt.attn_n else layer;
-                // a page holds every layer's rows in its format (cuda_pages.zig): the head's on a pool's pages too
-                const row = pages.rowBytes(pg.kv, part);
+                // a page holds the model's rows in its format, the head's on a pool's pages in its own (Paged.format)
+                const row = pages.rowBytes(pg.format(at_layer), part);
                 if (row != p.row) return error.SnapShape;
                 const per = pages.rows(part, pg.tokens);
                 const n = p.n / row;

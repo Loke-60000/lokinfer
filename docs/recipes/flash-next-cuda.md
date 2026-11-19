@@ -83,12 +83,14 @@ tensorfold-native serve /path/to/checkpoint --temperature 0
   with a power-of-two scale a position and KV head: 1,056 bytes a position and layer instead of 2,048, so a token's
   caches take about 17.5 KiB instead of 30 KiB. The indexer's keys, the pooled blocks and the DeltaNet states stay
   bf16. Attention reads the codes widened to bf16 exactly, so it is the bf16 kernels' arithmetic on rows rounded to
-  e4m3: lossy against a bf16 cache, deterministic for a given prompt. The MTP head's own cache stays bf16 while a
-  stream still fits the bytes it is charged (all but a stream within a twentieth of the full window;
-  `TF_FLASHNEXT_HEAD_KV=fp8` keeps it fp8); on a pool's pages it is in the pages' format. It covers contiguous and
-  paged caches (`TF_FLASHNEXT_KV_PAGES`), `TF_FLASHNEXT_ATTN_LANES=1` (a round whose lanes hold one format), images
-  and video, the prompt cache and `--learn-conversations` (a kept state's head rows on disk in the format a stream
-  takes when it fits; others stay in memory). bf16 stays the default.
+  e4m3: lossy against a bf16 cache, deterministic for a given prompt. The MTP head's own cache stays bf16 (fp8 rows
+  there cost it about a fifth of its accepted drafts) while a stream still fits the bytes it is charged: all but a
+  contiguous stream within a twentieth of the full window, and always on a pool's pages, whose head share is bf16
+  (about 18.4 KiB a token instead of 17.5). `TF_FLASHNEXT_HEAD_KV=fp8` keeps it fp8 (`bf16`, the default, or
+  `fp8`; anything else is refused at load). It covers contiguous and paged caches (`TF_FLASHNEXT_KV_PAGES`),
+  `TF_FLASHNEXT_ATTN_LANES=1` (a round whose lanes hold one format), images and video, the prompt cache and
+  `--learn-conversations` (a kept state's head rows on disk in the format a stream takes when it fits; others stay in
+  memory). bf16 stays the default.
 - `--no-drafts` serves without the MTP head; `"draft": false` on a request does the same for that request.
 - `TF_FLASHNEXT_READOUT_ROWS` (default 64, `0` never) is the rows from which the hyper-connection read-out takes the prompt
   tiles. Same bits either way; `128` keeps 16-stream decode rounds on the row kernels, up to 7% quicker on a GB10.

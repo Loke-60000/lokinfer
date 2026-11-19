@@ -15,7 +15,8 @@
 const std = @import("std");
 const wt = @import("cuda_prompt_wt.zig");
 
-/// The attention caches' format of an engine; every sequence, draft cache and kept state of it uses the same one.
+/// The attention caches' format of an engine; every sequence of it uses the same one, and every MTP head cache its
+/// own (headFor).
 pub const Kv = enum {
     bf16,
     fp8,
@@ -46,6 +47,17 @@ pub const Kv = enum {
         return kv.kvRow() + index_row;
     }
 };
+
+/// The MTP head's own cache's format under main caches in `main`, by TF_FLASHNEXT_HEAD_KV (`setting`): bf16 when unset.
+/// The head is one layer and its drafts are only proposals, but fp8 rows there cost it about a fifth of its accepted
+/// drafts, for (2,048 - 1,056) bytes a position saved; "fp8" keeps the head's cache in `main` too. A contiguous stream
+/// within a twentieth of the full window keeps it in `main` all the same (cuda_mtp_draft.zig headFormat).
+pub fn headFor(main: Kv, setting: ?[]const u8) !Kv {
+    const v = setting orelse return .bf16;
+    if (std.mem.eql(u8, v, "bf16")) return .bf16;
+    if (std.mem.eql(u8, v, "fp8")) return main;
+    return error.BadHeadKv;
+}
 
 /// Bytes after an FP8 key row's codes: s_k and s_v (fp32) and 8 zero bytes, so rows stay 16-byte aligned.
 pub const key_trailer = 16;
@@ -211,6 +223,20 @@ test "the README's per-token figures: 13 layers of 1,376 bytes, 17,888 fp8 again
     try std.testing.expectEqual(@as(usize, 1376), Kv.fp8.position() + pooled);
     try std.testing.expectEqual(@as(usize, 17888), 13 * (Kv.fp8.position() + pooled));
     try std.testing.expectEqual(@as(usize, 30784), 13 * (Kv.bf16.position() + pooled));
+}
+
+test "the MTP head's cache: bf16 unless TF_FLASHNEXT_HEAD_KV=fp8 keeps it in the main format; other values refused" {
+    for ([_]Kv{ .bf16, .fp8 }) |main| {
+        try std.testing.expectEqual(Kv.bf16, try headFor(main, null));
+        try std.testing.expectEqual(Kv.bf16, try headFor(main, "bf16"));
+        try std.testing.expectEqual(main, try headFor(main, "fp8"));
+        for ([_][]const u8{ "", "fp16", "FP8", "1" }) |v| try std.testing.expectError(error.BadHeadKv, headFor(main, v));
+    }
+}
+
+test "the README's per-token figures with the head's cache in bf16 under fp8: 12 layers of 1,376 bytes and 2,368" {
+    const pooled = wt.index_dim * 2 / wt.index_ratio;
+    try std.testing.expectEqual(@as(usize, 18880), 12 * (Kv.fp8.position() + pooled) + Kv.bf16.position() + pooled);
 }
 
 test "the e4m3 table: 126 finite magnitudes, 448 at the top, 2^-9 at the bottom, NaN at 0x7F" {

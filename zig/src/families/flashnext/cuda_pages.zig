@@ -33,18 +33,22 @@ pub fn layerBytes(kv: Kv, tokens: usize) usize {
 
 /// Bytes a page takes: every attention layer's share.
 pub fn pageBytes(kv: Kv, tokens: usize) usize {
-    return pageBytesOf(kv, tokens, wt.attn_n);
+    return pageBytesOf(kv, tokens, null);
 }
 
-/// Bytes a page of `layers` attention layers takes (the model's, and the MTP head's cache when it drafts).
-pub fn pageBytesOf(kv: Kv, tokens: usize, layers: usize) usize {
-    return layers * layerBytes(kv, tokens);
+/// Bytes a page takes with the MTP head's cache after the model's layers when it drafts, its share in format `head`.
+pub fn pageBytesOf(kv: Kv, tokens: usize, head: ?Kv) usize {
+    return wt.attn_n * layerBytes(kv, tokens) + if (head) |h| layerBytes(h, tokens) else 0;
 }
 
 /// Where `part` of attention layer `layer` starts inside a page.
 pub fn offset(kv: Kv, tokens: usize, layer: usize, part: Part) usize {
-    const at = layer * layerBytes(kv, tokens);
-    return at + switch (part) {
+    return layer * layerBytes(kv, tokens) + partAt(kv, tokens, part);
+}
+
+/// Where `part` starts inside one layer's share of a page.
+fn partAt(kv: Kv, tokens: usize, part: Part) usize {
+    return switch (part) {
         .key => 0,
         .value => tokens * kv.keyRow(),
         .index => tokens * kv.kvRow(),
@@ -93,25 +97,30 @@ pub const Paged = struct {
     own_ids: bool = true,
     /// The page test's own arena.
     arena: ?cuda.DeviceBuffer = null,
-    /// Attention layers a page holds: the model's, and the MTP head's after them in a pool's pages.
-    layers: usize = wt.attn_n,
-    /// The format of its key and value rows (the engine's --kv-cache).
+    /// The format of the model's key and value rows (the engine's --kv-cache).
     kv: Kv = .bf16,
+    /// In a pool's pages, the MTP head's cache after the model's layers (layer attn_n), its rows in this format (Head.kv).
+    head: ?Kv = null,
     stream: ?cuda.Stream = null,
 
     pub fn pg(p: *const Paged) Pg {
-        return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOf(p.kv, p.tokens, p.layers) / 2), .ptok = @intCast(p.tokens) };
+        return .{ .pt = p.table.ptr, .ps = @intCast(pageBytesOf(p.kv, p.tokens, p.head) / 2), .ptok = @intCast(p.tokens) };
+    }
+
+    /// The format of attention layer `layer`'s rows: the model's, or the head's for the layer after them.
+    pub fn format(p: *const Paged, layer: usize) Kv {
+        return if (layer == wt.attn_n) p.head.? else p.kv;
     }
 
     /// `part` of attention layer `layer` in page 0: the cache pointer a kernel takes beside pg().
     pub fn at(p: *const Paged, layer: usize, part: Part) u64 {
-        return p.base + offset(p.kv, p.tokens, layer, part);
+        return p.base + layer * layerBytes(p.kv, p.tokens) + partAt(p.format(layer), p.tokens, part);
     }
 
     /// Byte address of row `row` of `part` of `layer` (a position, or a block for pooled).
     pub fn rowAt(p: *const Paged, layer: usize, part: Part, row: usize) u64 {
         const per = rows(part, p.tokens);
-        return p.base + @as(u64, p.ids[row / per]) * pageBytesOf(p.kv, p.tokens, p.layers) + offset(p.kv, p.tokens, layer, part) + (row % per) * rowBytes(p.kv, part);
+        return p.at(layer, part) + @as(u64, p.ids[row / per]) * pageBytesOf(p.kv, p.tokens, p.head) + (row % per) * rowBytes(p.format(layer), part);
     }
 
     /// Borrowed views of each attention layer's `part` in page 0 (what kc, vc, ikc and pooled hold when paged).
@@ -176,6 +185,25 @@ test "fp8 pages: 544-byte key rows then 512-byte value rows a position, the inde
     try std.testing.expectEqual(pageBytes(.fp8, t) + offset(.fp8, t, 2, .value) + 3 * 512, p.rowAt(2, .value, 3));
     try std.testing.expectEqual(@as(i64, @intCast(pageBytes(.fp8, t) / 2)), p.pg().ps);
     try std.testing.expectEqual(@as(usize, 0), pageBytes(.fp8, t) % 16);
+}
+
+test "a pool's page with the MTP head's cache in bf16 after twelve fp8 layers: its share and rows in bf16" {
+    const t = 16;
+    var ids = [_]u32{ 1, 0 };
+    const p: Paged = .{ .base = 0, .table = .{ .d = undefined, .ptr = 0x100, .len = 0, .borrowed = true }, .ids = &ids, .tokens = t, .kv = .fp8, .head = .bf16 };
+    const page = pageBytesOf(.fp8, t, .bf16);
+    try std.testing.expectEqual(pageBytes(.fp8, t) + layerBytes(.bf16, t), page);
+    try std.testing.expectEqual(@as(i64, @intCast(page / 2)), p.pg().ps);
+    // the model's layers as on a page without the head
+    try std.testing.expectEqual(page + offset(.fp8, t, 5, .value) + 3 * 512, p.rowAt(5, .value, 3));
+    // the head's: after the model's, 1,024-byte key and value rows
+    const head = wt.attn_n * layerBytes(.fp8, t);
+    try std.testing.expectEqual(head, p.at(wt.attn_n, .key));
+    try std.testing.expectEqual(head + t * 1024, p.at(wt.attn_n, .value));
+    try std.testing.expectEqual(head + t * 2048, p.at(wt.attn_n, .index));
+    try std.testing.expectEqual(page + head + t * 1024 + 3 * 1024, p.rowAt(wt.attn_n, .value, 3));
+    try std.testing.expectEqual(head + t * (2048 + index_row) + index_row, p.rowAt(wt.attn_n, .pooled, 5));
+    try std.testing.expectEqual(page, head + layerBytes(.bf16, t));
 }
 
 test {

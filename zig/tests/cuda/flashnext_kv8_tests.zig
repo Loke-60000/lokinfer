@@ -316,6 +316,95 @@ fn lanes(r: *Rig, g: *const flash.Glue, c: Cache) !void {
     try r.sameRows("fp8 lanes attention", u16, got, try r.back(u16, want, rows * q_heads * head_dim));
 }
 
+/// The MTP head's own cache in bf16 on a pool's pages beside twelve fp8 layers (cuda_pages.zig Paged.head): the bf16
+/// kernels through the mixed page's table and stride, at the head's layer, write and read what they do on contiguous rows.
+fn headPages(r: *Rig, g: *const flash.Glue, pages: Pages, c: Cache) !void {
+    const layout = flash.pages;
+    const kv_b = kvf.Kv.bf16.keyRow();
+    const page = layout.pageBytesOf(.fp8, ptok, .bf16);
+    const p: layout.Paged = .{ .base = 0, .table = undefined, .ids = &.{}, .tokens = ptok, .kv = .fp8, .head = .bf16 };
+    // the head's layer follows the model's: pageBytes counts the model's alone
+    const attn_n = layout.pageBytes(.fp8, ptok) / layout.layerBytes(.fp8, ptok);
+    const key_at = p.at(attn_n, .key);
+    const value_at = p.at(attn_n, .value);
+    const index_at = p.at(attn_n, .index);
+    try check.expect(key_at == layout.pageBytes(.fp8, ptok), "the head's share starts after the model's layers", .{});
+    try check.expect(value_at - key_at == ptok * kv_b and index_at - value_at == ptok * kv_b, "the head's share of a page holds bf16 rows", .{});
+    const pg: flash.Pg = .{ .pt = pages.table, .ps = @intCast(page / 2), .ptok = ptok };
+    const at = struct {
+        fn of(x: Pages, n: usize, pos: usize, part: usize) usize {
+            return @as(usize, @intCast(x.ids[pos / ptok])) * n + part + pos % ptok * kvf.Kv.bf16.keyRow();
+        }
+    }.of;
+
+    // the write: contiguous bf16 rows, then the same launch through the mixed pages
+    const rows = 17;
+    const pos0 = 700;
+    const dp = try r.dev(std.mem.sliceAsBytes(r.bfs(rows * proj_n, 2)));
+    const dpos = try r.dev(std.mem.sliceAsBytes(&[_]i32{ pos0, 0, 0, 0 }));
+    const dqw = try r.dev(std.mem.sliceAsBytes(r.f32s(head_dim, 0.5, 1.5)));
+    const dkw = try r.dev(std.mem.sliceAsBytes(r.f32s(head_dim, 0.5, 1.5)));
+    const diw = try r.dev(std.mem.sliceAsBytes(r.f32s(index_dim, 0.5, 1.5)));
+    const dinv = try r.dev(std.mem.sliceAsBytes(try inverse(r)));
+    const q = try r.out(rows * q_heads * head_dim * 2);
+    const iq = try r.out(rows * index_heads * index_dim * 2);
+    const kc = try r.out(cap * kv_b);
+    const vc = try r.out(cap * kv_b);
+    const ikc = try r.out(cap * index_dim * 2);
+    try g.attnPrep(r.s, dp, dpos, dqw, dkw, diw, dinv, q, kc, vc, iq, ikc, eps, rows, .full, .{});
+    const arena = try r.out(pages.ids.len * page);
+    const q_p = try r.out(rows * q_heads * head_dim * 2);
+    const iq_p = try r.out(rows * index_heads * index_dim * 2);
+    try g.attnPrep(r.s, dp, dpos, dqw, dkw, diw, dinv, q_p, arena + key_at, arena + value_at, iq_p, arena + index_at, eps, rows, .full, pg);
+    try r.sameRows("head paged prep queries", u16, q_p, try r.back(u16, q, rows * q_heads * head_dim));
+    const got = try r.back(u8, arena, pages.ids.len * page);
+    const kb = try r.back(u8, kc, cap * kv_b);
+    const vb = try r.back(u8, vc, cap * kv_b);
+    for (pos0..pos0 + rows) |pos| {
+        try check.sameBytes("head paged prep key rows", got[at(pages, page, pos, key_at)..][0..kv_b], kb[pos * kv_b ..][0..kv_b]);
+        try check.sameBytes("head paged prep value rows", got[at(pages, page, pos, value_at)..][0..kv_b], vb[pos * kv_b ..][0..kv_b]);
+    }
+
+    // the reads over the head's bf16 rows, dense and sparse, chunked (1, 3 and 20 rows) and fused
+    const host = try r.a.alloc(u8, pages.ids.len * page);
+    @memset(host, 0xff);
+    const kd = std.mem.sliceAsBytes(c.kcd);
+    const vd = std.mem.sliceAsBytes(c.vcd);
+    for (0..cap) |pos| {
+        @memcpy(host[at(pages, page, pos, key_at)..][0..kv_b], kd[pos * kv_b ..][0..kv_b]);
+        @memcpy(host[at(pages, page, pos, value_at)..][0..kv_b], vd[pos * kv_b ..][0..kv_b]);
+    }
+    const mixed = try r.dev(host);
+    const dkc = try r.dev(kd);
+    const dvc = try r.dev(vd);
+    for ([_]bool{ false, true }) |sparse| {
+        const counts = [_]usize{ 1, 3, 20 };
+        const most = counts[counts.len - 1];
+        const p0: usize = if (sparse) 2600 else 1100;
+        const dq = try r.dev(std.mem.sliceAsBytes(r.bfs(most * q_heads * head_dim, 1)));
+        const sel = try rowsOf(r, p0, most, sparse);
+        const dp0 = try r.dev(std.mem.sliceAsBytes(&[_]i32{ @intCast(p0), 0, 0, 0 }));
+        const po = try r.out(most * nch * q_heads * head_dim * 4);
+        const pm = try r.out(most * nch * q_heads * 4);
+        const pl = try r.out(most * nch * q_heads * 4);
+        for (counts) |m| {
+            const chunks = if (sparse) (idw + 511) / 512 else (p0 + m + 511) / 512;
+            const want = try r.out(m * q_heads * head_dim * 2);
+            try g.attnChunks(r.s, dq, dkc, dvc, dp0, po, pm, pl, sel.ids, sel.nk, sel.spr, m, .full, chunks, true, .{});
+            try g.attnMerge(r.s, po, pm, pl, dp0, want, sel.nk, sel.spr, m, .full, true);
+            const paged = try r.out(m * q_heads * head_dim * 2);
+            try g.attnChunks(r.s, dq, mixed + key_at, mixed + value_at, dp0, po, pm, pl, sel.ids, sel.nk, sel.spr, m, .full, chunks, true, pg);
+            try g.attnMerge(r.s, po, pm, pl, dp0, paged, sel.nk, sel.spr, m, .full, true);
+            try r.sameRows("head paged attention", u16, paged, try r.back(u16, want, m * q_heads * head_dim));
+        }
+        const want = try r.out(most * q_heads * head_dim * 2);
+        try g.attnFused(r.s, dq, dkc, dvc, dp0, want, sel.ids, sel.nk, sel.spr, most, .full, .{});
+        const paged = try r.out(most * q_heads * head_dim * 2);
+        try g.attnFused(r.s, dq, mixed + key_at, mixed + value_at, dp0, paged, sel.ids, sel.nk, sel.spr, most, .full, pg);
+        try r.sameRows("head paged attention fused", u16, paged, try r.back(u16, want, most * q_heads * head_dim));
+    }
+}
+
 pub fn run(gpu: check.Gpu) !void {
     var arena: std.heap.ArenaAllocator = .init(gpu.gpa);
     defer arena.deinit();
@@ -330,5 +419,6 @@ pub fn run(gpu: check.Gpu) !void {
     try attention(&r, &g, c, pages, false);
     try attention(&r, &g, c, pages, true);
     try lanes(&r, &g, c);
-    check.pass("flashnext-kv8: the quantizing write equals the format's model byte for byte; the widening reads equal the bf16 kernels on the dequantized rows, dense and sparse, chunked and fused; paged and one-launch lanes equal the contiguous fp8 launches", .{});
+    try headPages(&r, &g, pages, c);
+    check.pass("flashnext-kv8: the quantizing write equals the format's model byte for byte; the widening reads equal the bf16 kernels on the dequantized rows, dense and sparse, chunked and fused; paged and one-launch lanes equal the contiguous fp8 launches; the MTP head's bf16 share of an fp8 pool page equals contiguous bf16", .{});
 }

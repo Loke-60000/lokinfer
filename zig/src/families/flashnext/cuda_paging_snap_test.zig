@@ -157,11 +157,11 @@ test "paged snapshots: drop requires context proof when its stream wait fails" {
 }
 
 test "paged snapshots: the pooled MTP head occupies the thirteenth layer with the same logical byte order" {
-    // the head's rows in the pages' format, bf16 or fp8
-    for ([_]Kv{ .bf16, .fp8 }) |kv| try pooledHead(kv);
+    // the head's rows in bf16 beside bf16 or fp8 layers, and in fp8 beside fp8 (TF_FLASHNEXT_HEAD_KV=fp8)
+    for ([_][2]Kv{ .{ .bf16, .bf16 }, .{ .fp8, .bf16 }, .{ .fp8, .fp8 } }) |kvs| try pooledHead(kvs[0], kvs[1]);
 }
 
-fn pooledHead(kv: Kv) !void {
+fn pooledHead(kv: Kv, head_kv: Kv) !void {
     var d = Fake.driver();
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
     var f: Fixture = undefined;
@@ -170,12 +170,15 @@ fn pooledHead(kv: Kv) !void {
     f.init(&d);
     var seq = f.seq(&d);
     var p = f.paged(&d);
-    p.layers = wt.attn_n + 1;
+    p.head = head_kv;
     seq.paged = p;
     const Draft = @import("cuda_mtp_draft.zig").Draft;
     var head = try Draft.initIn(std.testing.allocator, &d, 200, 8, 16, &p, 0xa000_0000, Draft.runBytes(8, 16));
     defer head.deinit();
-    try std.testing.expectEqual(kv, head.kv);
+    try std.testing.expectEqual(head_kv, head.kv);
+    // the head's layer starts after the model's twelve, its parts at its own rows' offsets
+    try std.testing.expectEqual(p.base + wt.attn_n * pages.layerBytes(kv, 64) + 64 * head_kv.keyRow(), head.vc.ptr);
+    try std.testing.expectEqual(@as(i64, @intCast(pages.pageBytesOf(kv, 64, head_kv) / 2)), head.pg.ps);
     head.len = seq.fed;
     const kept = try snap.save(std.testing.allocator, &d, stream, &seq, &head);
     defer snap.drop(std.testing.allocator, stream, kept);
@@ -194,7 +197,7 @@ fn pooledHead(kv: Kv) !void {
         while (row < count) : (i += 1) {
             const take = @min(per, count - row);
             try std.testing.expectEqual(p.rowAt(wt.attn_n, part, row), saved[i][1]);
-            try std.testing.expectEqual(take * pages.rowBytes(kv, part), saved[i][2]);
+            try std.testing.expectEqual(take * pages.rowBytes(head_kv, part), saved[i][2]);
             row += take;
         }
     }
@@ -204,7 +207,7 @@ fn pooledHead(kv: Kv) !void {
         try std.testing.expectEqual(kept.buf.ptr + off, copy[0]);
         off += copy[2];
     }
-    try std.testing.expectEqual(@as(u64, snap.bytesKv(150, .full, kv, kv)), off);
+    try std.testing.expectEqual(@as(u64, snap.bytesKv(150, .full, kv, head_kv)), off);
     Fake.n = 0;
     seq.fed = 0;
     try snap.restore(stream, &seq, &head, kept);

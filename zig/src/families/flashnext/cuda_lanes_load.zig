@@ -22,6 +22,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
     const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
+    _ = try @import("cuda_mtp_draft.zig").headSetting(if (o.kv8) .fp8 else .bf16); // TF_FLASHNEXT_HEAD_KV, likewise
     const mode = try config.mode(gpa, io, dir);
     if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
@@ -115,8 +116,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
     if (o.vision) |v| stream_bytes += visionStreamBytes(v, o.context);
     if (page_tokens > 0) {
-        // the lane's head runs at the engine's chunk: its cache on the stream's pages (in the pages' format), its buffers in the run
-        own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
+        // the lane's head runs at the engine's chunk: its cache on the stream's pages (bf16 beside fp8 layers unless
+        // TF_FLASHNEXT_HEAD_KV=fp8), its buffers in the run
+        own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk, .kv = mtp.headPreferred(kv) } else null;
         const head_bytes = if (own.head) |h| mtp.Draft.bytesKv(window, h.ids.len, own.engine.chunk, own.engine.heads, kv) else 0;
         own.kv.layout = @import("cuda_kv_lanes.zig").layout(kv, o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
     }
