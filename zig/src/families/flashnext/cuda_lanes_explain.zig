@@ -12,6 +12,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
         error.AblateFileMissesDirections, error.AblateFileMissesLambdas, error.AblateFileMissesFirstLayer => explain(err),
         error.AblateLambdaShape, error.AblateFirstLayerShape, error.BadAblateScale => explain(err),
+        error.AblateLayersShape, error.AblateRowScaleShape => explain(err),
         else => null,
     };
 }
@@ -36,6 +37,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.IdentitiesMalformed, error.IdentitiesDuplicate, error.IdentitiesTooMany => "TENSORFOLD_IDENTITIES takes id=path entries apart by commas or newlines, each id once, at most 32",
         error.BadAblateScale => "TENSORFOLD_ABLATE_SCALE takes a finite number (1: the file's strengths)",
         error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal, error.AblateFileMissesDirections, error.AblateFileMissesLambdas, error.AblateFileMissesFirstLayer, error.AblateLambdaShape, error.AblateFirstLayerShape => "an identity's file takes `directions` [k, 2560] fp32 orthonormal rows (k <= 4), `lam_attn` and `lam_shared` [k] fp32 and `first_layer` [1] int64 under 48; the log names the file",
+        error.AblateLayersShape, error.AblateRowScaleShape => "a per-layer identity's file takes `layers` [n] int64 increasing under 48, `directions` [n, 2560] fp32 unit rows, `lam` [n] fp32 and optionally `row_scale` [n, 2560] fp32 > 0; the log names the file",
     };
 }
 
