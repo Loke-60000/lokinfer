@@ -6,9 +6,11 @@
 //!   values [cap, kv_heads, head_dim] bytes: head_dim e4m3 codes (their scale s_v is in the key row's trailer).
 //! A row's scale is 2^(ceil(log2 amax) - 8): its largest value lands in (128, 256], under e4m3's 448, so nothing
 //! saturates. A code times a power of two is a bf16 value, so reading a row (dequantize) is exact and the attention
-//! sums are those of the bf16 kernels on the dequantized rows. The kernels are flashnext_attn.cu's fn_attn_prep_kv8
-//! (quantize on write) and fn_attn_chunks_kv8 and fn_attn_fused_kv8 (dequantize on read). This file holds the sizes and
-//! a CPU model of the arithmetic that the tests hold the CUDA formulas to.
+//! sums are those of the bf16 kernels on the dequantized rows. The kernels are flashnext_attn.cu's fn_attn_prep*_kv8
+//! (quantize on write) and fn_attn_chunks*_kv8 and fn_attn_fused*_kv8 (dequantize on read), contiguous, paged
+//! (TF_FLASHNEXT_KV_PAGES: a page's slot holds its positions' key rows, then their value rows) and a shared round's lanes
+//! (flashnext_attn_lanes.cuh). This file holds the sizes and a CPU model of the arithmetic that the tests hold the CUDA
+//! formulas to.
 
 const std = @import("std");
 const wt = @import("cuda_prompt_wt.zig");

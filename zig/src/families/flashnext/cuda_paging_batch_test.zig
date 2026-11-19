@@ -12,6 +12,9 @@ const C = struct {
     var chunks: usize = 0;
     var merge: usize = 0;
     var fused: usize = 0;
+    /// The format the pass's sequence holds: its prep, chunks and fused launches take that format's routes.
+    var kv: flash.kv_format.Kv = .bf16;
+    var kv8: usize = 0;
     fn tri() flash.Tri {
         owned.mixed = bits;
         return .{ .set = if (mode == 0) null else &captured, .own = if (mode == 1) null else &owned, .s = undefined };
@@ -26,6 +29,7 @@ const C = struct {
         chunks = 0;
         merge = 0;
         fused = 0;
+        kv8 = 0;
         launches = 0;
         kept = 0;
         plain = 0;
@@ -57,6 +61,7 @@ const Fake = struct {
     pub fn attnGate(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn attnChunks(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
+        try std.testing.expectEqual(flash.kv_format.Kv.bf16, C.kv);
         C.chunks += 1;
     }
     pub fn attnMerge(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
@@ -64,17 +69,24 @@ const Fake = struct {
     }
     pub fn attnFused(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
+        try std.testing.expectEqual(flash.kv_format.Kv.bf16, C.kv);
         C.fused += 1;
     }
-    // --kv-cache fp8 (contiguous only): a paged pass never reaches these
-    pub fn attnPrepKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
-        return error.KvCachePaged;
+    // --kv-cache fp8: the same routes into e4m3 rows, contiguous or through the same page table
+    pub fn attnPrepKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
+        try std.testing.expectEqual(C.expected_pg, pg);
+        try std.testing.expectEqual(flash.kv_format.Kv.fp8, C.kv);
+        C.kv8 += 1;
     }
-    pub fn attnChunksKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
-        return error.KvCachePaged;
+    pub fn attnChunksKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
+        try std.testing.expectEqual(C.expected_pg, pg);
+        try std.testing.expectEqual(flash.kv_format.Kv.fp8, C.kv);
+        C.chunks += 1;
     }
-    pub fn attnFusedKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
-        return error.KvCachePaged;
+    pub fn attnFusedKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
+        try std.testing.expectEqual(C.expected_pg, pg);
+        try std.testing.expectEqual(flash.kv_format.Kv.fp8, C.kv);
+        C.fused += 1;
     }
     pub fn hcNormalize(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn hcDenseMix(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
@@ -97,7 +109,7 @@ const Fake = struct {
 fn fun(d: *const cuda.Driver, id: usize) cuda.Function {
     return .{ .d = d, .handle = @ptrFromInt(id) };
 }
-test "paged grouped prompts: every current attention route receives the sequence page table" {
+test "paged grouped prompts: every current attention route receives the sequence page table, bf16 or fp8 rows" {
     const P = B.Pass(Fake);
     const LayerPtr = @typeInfo(@TypeOf(P.attnBlock)).@"fn".param_types[1].?;
     const Layer = @typeInfo(LayerPtr).pointer.child;
@@ -166,14 +178,17 @@ test "paged grouped prompts: every current attention route receives the sequence
     p.seq.pooled = &buffers;
     p.seq.scores = 0xc000;
     const modes = [_]flash.Pg{ .{}, .{ .pt = 0x50000, .ps = 12 * 48 * 1184, .ptok = 48 } };
-    for (modes) |pg| for ([_]usize{ 1, 16, 17, 256, 257, 1024, 1025, 4096 }) |rows| {
+    for ([_]flash.kv_format.Kv{ .bf16, .fp8 }) |kv| for (modes) |pg| for ([_]usize{ 1, 16, 17, 256, 257, 1024, 1025, 4096 }) |rows| {
         C.mode = 0;
         C.bits = 0;
         C.expected_pg = pg;
+        C.kv = kv;
         C.reset();
         p.rows = rows;
         p.seq.pg = pg;
+        p.seq.kv = kv;
         try p.attnBlock(&lw, 0);
+        try std.testing.expectEqual(@intFromBool(kv == .fp8), C.kv8);
         const fused = rows > 256;
         try std.testing.expectEqual(if (fused) (rows + 1023) / 1024 else @as(usize, 0), C.fused);
         const old = if (fused) @as(usize, 0) else (rows + 255) / 256;

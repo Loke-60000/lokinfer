@@ -27,8 +27,9 @@ pub const Vision = struct {
     /// prep and pool through a stream's page table (TF_FLASHNEXT_KV_PAGES).
     prep_paged: cuda.Function,
     pool_paged: cuda.Function,
-    /// fn_attn_prep_media into fp8 caches (--kv-cache fp8); null: bf16 caches.
+    /// fn_attn_prep_media into fp8 caches (--kv-cache fp8), contiguous and through a page table; null: bf16 caches.
     prep8: ?cuda.Function = null,
+    prep8_paged: ?cuda.Function = null,
     pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, limits: Limits, rank: usize, prep: cuda.Function, pool: cuda.Function, prep_paged: cuda.Function, pool_paged: cuda.Function) !*Vision {
         try shared.media.checkLimits(limits);
         const settings = (try shared.Settings.read(a, io, dir)) orelse return error.NoVisionTower;
@@ -81,11 +82,11 @@ pub const Vision = struct {
         return video.prepare(a, s, v.processor, max_tokens, max_frames);
     }
     pub fn state(v: *Vision, ids: []const u32, images: []const @import("lanes").stream.Image, from: usize) !media.State {
-        return .{ .image = try shared.media.Media.init(v.a, v.encoder, ids, images, v.limits, from), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged, .prep8 = v.prep8 };
+        return .{ .image = try shared.media.Media.init(v.a, v.encoder, ids, images, v.limits, from), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged, .prep8 = v.prep8, .prep8_paged = v.prep8_paged };
     }
     pub fn receive(v: *Vision, n: usize, runs: []const shared.media.Run) !media.State {
         const p = try shared.media.Plan.init(v.a, n, runs, v.limits);
-        return .{ .image = try shared.media.Media.allocate(p, v.encoder), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged, .prep8 = v.prep8 };
+        return .{ .image = try shared.media.Media.allocate(p, v.encoder), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged, .prep8 = v.prep8, .prep8_paged = v.prep8_paged };
     }
     pub fn explain(err: anyerror) ?[]const u8 {
         return switch (err) {

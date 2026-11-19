@@ -42,7 +42,8 @@ __device__ __forceinline__ int partner(int d, int half) {
 #include "flashnext_pages.cuh"
 // --kv-cache fp8 (cuda_kv.zig): a position's KV head keeps its keys as a row of KS bytes, HD e4m3 codes then s_k and s_v
 // (fp32) and 8 zero bytes, and its values as a row of HD codes. A row's scale is 2^(ceil(log2 amax) - 8) from the bits of
-// its largest magnitude, so its largest code lies in (128, 256] and nothing saturates (e4m3 holds 448).
+// its largest magnitude, so its largest code lies in (128, 256] and nothing saturates (e4m3 holds 448). Paged, a page's
+// slot holds its positions' key rows, then their value rows, as the bf16 layout does with the narrower rows.
 constexpr int KS = HD + 16;
 
 // A block's largest value, whatever the order (fmaxf drops a NaN: the codes carry it).
@@ -82,6 +83,16 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
     if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
 }
 
+// Bytes from a paged fp8 cache's page-0 slot to position p's page (0 contiguous), and p's row within it.
+template <bool PAGED>
+__device__ __forceinline__ long long kv8_page(const Pg& pg, int p) {
+    return PAGED ? static_cast<long long>(pg.pt[p / pg.ptok]) * pg.ps * 2 : 0;
+}
+template <bool PAGED>
+__device__ __forceinline__ long long kv8_row(const Pg& pg, int p) {
+    return PAGED ? p % pg.ptok : p;
+}
+
 // Eight e4m3 codes (two words of a row) times s as eight bf16 (one 16-byte store): every product is a bf16 value, so the
 // widening through half and fp32 is exact.
 __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, float s) {
@@ -110,7 +121,6 @@ __device__ __forceinline__ int media_pos(int pos, int d, int half, const int* ro
 
 // glue._attn_prep (text positions, bf16 cache), program (row, head): heads normed, rounded, roped, rounded, stored.
 // KV8: the cache is cuda_kv.zig's fp8 rows (KC and VC are bytes there); the KV head's program quantizes its key and value.
-// fp8 rows are contiguous only (no page table).
 template <bool PAGED, bool KV8 = false>
 __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
                                                                const float* __restrict__ QW, const float* __restrict__ KW,
@@ -144,12 +154,13 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
     if (head < NQ) {
         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
     } else if (!index) {
-        const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
         const __nv_bfloat16 v = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
         if constexpr (KV8) {
-            static_assert(!PAGED, "fp8 rows are contiguous");
-            kv8_store(reinterpret_cast<unsigned char*>(KC), reinterpret_cast<unsigned char*>(VC), slot, bf(out), bf(v), scratch);
+            const long long page = kv8_page<PAGED>(pg, pos);
+            kv8_store(reinterpret_cast<unsigned char*>(KC) + page, reinterpret_cast<unsigned char*>(VC) + page,
+                      kv8_row<PAGED>(pg, pos) * NKV + head - NQ, bf(out), bf(v), scratch);
         } else {
+            const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
             const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
             KC[at + d] = out;
             VC[at + d] = v;
@@ -222,6 +233,31 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media_kv8(const _
                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
                                                                int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
     fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n, delta, Pg{});
+}
+
+// fn_attn_prep_kv8 and fn_attn_prep_media_kv8 through a stream's page table: KC and VC are its arena's fp8 slot in
+// page 0 (cuda_pages.zig with Kv.fp8), IKC its bf16 indexer keys as fn_attn_prep_paged's.
+extern "C" __global__ void __launch_bounds__(256)
+    fn_attn_prep_paged_kv8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0, const float* __restrict__ QW,
+                           const float* __restrict__ KW, const float* __restrict__ IW, const float* __restrict__ INV,
+                           __nv_bfloat16* __restrict__ Q, unsigned char* __restrict__ KC, unsigned char* __restrict__ VC,
+                           __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
+                           int NKV, int NI, int IHD, int HALF, Pg pg) {
+    fn_attn_prep_body<true, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC),
+                                  reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr,
+                                  0, 0, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    fn_attn_prep_media_paged_kv8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
+                                 const float* __restrict__ QW, const float* __restrict__ KW, const float* __restrict__ IW,
+                                 const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+                                 unsigned char* __restrict__ KC, unsigned char* __restrict__ VC,
+                                 __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
+                                 int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) {
+    fn_attn_prep_body<true, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC),
+                                  reinterpret_cast<__nv_bfloat16*>(VC), IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3,
+                                  n, delta, pg);
 }
 
 // glue._attn_gate, program (row, head) of HD threads: bf16(o / (1 + e^-gate)) and its 32-group sums.
@@ -329,8 +365,9 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
 }
 
 // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
-// KV8 (ONE only, not PAGED): KC and VC are cuda_kv.zig's fp8 rows; a tile's codes are widened to bf16 (times each key's scale,
-// exact) into the same shared rows, so everything after the loads is the bf16 kernel's, on the dequantized keys and values.
+// KV8 (ONE only, contiguous or PAGED): KC and VC are cuda_kv.zig's fp8 rows; a tile's codes are widened to bf16 (times each
+// key's scale, exact) into the same shared rows, so everything after the loads is the bf16 kernel's, on the dequantized
+// keys and values.
 template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool KV8 = false>
 __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
@@ -338,7 +375,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
                                             const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
                                             int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA,
                                             Pg pg = {}) {
-    static_assert(!KV8 || (ONE && !PAGED), "fp8 rows are contiguous and staged one buffer at a time");
+    static_assert(!KV8 || ONE, "fp8 rows are staged one buffer at a time");
+    static_assert(!KV8 || TK * (HD / 16) == 4 * 128, "fp8 rows: four register items a thread and tile");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     typedef __nv_bfloat16 Row[HD + 8];
     Row* qs = reinterpret_cast<Row*>(smem_raw);                  // [QR] the row's query heads
@@ -397,9 +435,9 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             uint4 w = make_uint4(0u, 0u, 0u, 0u);
             float sc = 0.0f;
             if (key >= 0) {
-                const long long slot = static_cast<long long>(key) * HK + hk;
-                const unsigned char* krow = kc + slot * KS;
-                w = *reinterpret_cast<const uint4*>((pass == 0 ? krow : vc + slot * HD) + 16 * cc16);
+                const long long page = kv8_page<PAGED>(pg, key), slot = kv8_row<PAGED>(pg, key) * HK + hk;
+                const unsigned char* krow = kc + page + slot * KS;
+                w = *reinterpret_cast<const uint4*>((pass == 0 ? krow : vc + page + slot * HD) + 16 * cc16);
                 sc = *reinterpret_cast<const float*>(krow + HD + 4 * pass);
             }
             if (pass == 0) { raw_k[i] = w; raw_sk[i] = sc; } else { raw_v[i] = w; raw_sv[i] = sc; }
@@ -662,6 +700,28 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_fused_kv8(const __nv_b
                                                                     float SCALE, int IDW, int QSA) {
     attn_chunks<1, true, true, false, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0, OUT, nullptr,
                                      nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
+}
+
+// fn_attn_chunks_kv8 and fn_attn_fused_kv8 through a stream's page table (cuda_pages.zig with Kv.fp8): the same sums.
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_chunks_paged_kv8(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
+                             const unsigned char* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ PO,
+                             float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
+                             const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                             int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+    attn_chunks<1, true, false, true, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC),
+                                            reinterpret_cast<const __nv_bfloat16*>(VC), POS0, PO, PM, PL, IDS, NKR, SPR, H,
+                                            HK, G, CH, NCH, SCALE, IDW, QSA, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    fn_attn_fused_paged_kv8(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
+                            const unsigned char* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ OUT,
+                            const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
+                            int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
+    attn_chunks<1, true, true, true, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC),
+                                           reinterpret_cast<const __nv_bfloat16*>(VC), POS0, OUT, nullptr, nullptr, IDS, NKR,
+                                           SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, pg);
 }
 
 // attn_chunks with the next tile's loads in flight (a decode round's few rows): the same sums.

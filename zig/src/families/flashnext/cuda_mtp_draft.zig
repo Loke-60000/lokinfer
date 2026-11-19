@@ -46,11 +46,18 @@ const Heads = @import("cuda_heads.zig").Heads;
 /// is used whenever the stream still fits what it is charged: all but a stream within a twentieth of the full window.
 /// TF_FLASHNEXT_HEAD_KV=fp8 keeps the head's cache in the main format.
 pub fn headFormat(main: kv_format.Kv, cap: usize, window: usize, draft_n: usize, rows: usize, h: Heads) kv_format.Kv {
-    if (main == .bf16) return .bf16;
-    if (std.c.getenv("TF_FLASHNEXT_HEAD_KV")) |v| if (std.mem.eql(u8, std.mem.span(v), "fp8")) return main;
-    const used = sizes.seqBytesFor(main, cap, h) + Draft.bytesKv(cap, draft_n, rows, h, .bf16);
+    const want = headPreferred(main);
+    if (want == main) return main;
+    const used = sizes.seqBytesFor(main, cap, h) + Draft.bytesKv(cap, draft_n, rows, h, want);
     const charged = sizes.seqBytesFor(main, window, h) + Draft.bytesKv(window, draft_n, rows, h, main);
-    return if (used <= charged) .bf16 else main;
+    return if (used <= charged) want else main;
+}
+
+/// The head cache's format a stream takes whenever it fits (headFormat) and kept states on disk hold (cuda_disk.zig): bf16,
+/// or the main format with TF_FLASHNEXT_HEAD_KV=fp8.
+pub fn headPreferred(main: kv_format.Kv) kv_format.Kv {
+    if (std.c.getenv("TF_FLASHNEXT_HEAD_KV")) |v| if (std.mem.eql(u8, std.mem.span(v), "fp8")) return main;
+    return .bf16;
 }
 
 /// One draft and its temperature-1 probability under the head.
@@ -349,7 +356,8 @@ pub const Draft = struct {
         };
         const head = wt.attn_n;
         const l: Layout = .of(pool_heads);
-        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
+        // the head's rows in the pages' format (the engine's --kv-cache)
+        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .kv = paged.kv, .rows_cap = @max(rows, l.rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
         d.streams = Carve.take(driver, &at, d.rows_cap * wide * 2);
         d.out = Carve.take(driver, &at, wide * 2);
         d.logits = Carve.take(driver, &at, l.rows * vocab * 2);

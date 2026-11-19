@@ -5,6 +5,7 @@ const pages = @import("cuda_pages.zig");
 const prompt = @import("cuda_prompt.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const snap = @import("cuda_snap.zig");
+const Kv = @import("cuda_kv.zig").Kv;
 
 const Fake = struct {
     var copies: [512][3]u64 = @splat(.{ 0, 0, 0 });
@@ -57,6 +58,8 @@ const Fixture = struct {
     states: [wt.linear_n]cuda.DeviceBuffer,
     kv: [4][wt.attn_n]cuda.DeviceBuffer,
     ids: [4]u32 = .{ 7, 2, 11, 0 },
+    /// The pages' and the sequence's rows (--kv-cache).
+    format: Kv,
     fn init(f: *Fixture, d: *const cuda.Driver) void {
         for (&f.conv, &f.states, 0..) |*cv, *st, i| {
             cv.* = .{ .d = d, .ptr = 0x10000 + i * 0x1000, .len = 0, .borrowed = true };
@@ -68,18 +71,23 @@ const Fixture = struct {
         };
     }
     fn paged(f: *Fixture, d: *const cuda.Driver) pages.Paged {
-        return .{ .base = 0x4000_0000, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false };
+        return .{ .base = 0x4000_0000, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false, .kv = f.format };
     }
     fn seq(f: *Fixture, d: *const cuda.Driver) prompt.Seq {
-        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = f.paged(d), .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = 150, .logits = &.{}, .cap = 200 };
+        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = f.paged(d), .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = 150, .logits = &.{}, .cap = 200, .kv = f.format };
     }
 };
 
-test "paged snapshots: save and restore keep contiguous order across partial shuffled pages" {
+test "paged snapshots: save and restore keep contiguous order across partial shuffled pages, bf16 or fp8 rows" {
+    for ([_]Kv{ .bf16, .fp8 }) |kv| try shuffled(kv);
+}
+
+fn shuffled(kv: Kv) !void {
     var d = Fake.driver();
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
     var f: Fixture = undefined;
     f.ids = .{ 7, 2, 11, 0 };
+    f.format = kv;
     f.init(&d);
     var seq = f.seq(&d);
     const kept = try snap.save(std.testing.allocator, &d, stream, &seq, null);
@@ -91,7 +99,7 @@ test "paged snapshots: save and restore keep contiguous order across partial shu
         try std.testing.expectEqual(kept.buf.ptr + off, copy[0]);
         off += copy[2];
     }
-    try std.testing.expectEqual(@as(u64, snap.bytes(150, false, .full)), off);
+    try std.testing.expectEqual(@as(u64, snap.bytesKv(150, .full, kv, null)), off);
     const p = f.paged(&d);
     var i: usize = 2 * wt.linear_n;
     for (std.enums.values(pages.Part)) |part| for (0..wt.attn_n) |layer| {
@@ -101,7 +109,7 @@ test "paged snapshots: save and restore keep contiguous order across partial shu
         while (r < count) : (i += 1) {
             const take = @min(per, count - r);
             try std.testing.expectEqual(p.rowAt(layer, part, r), saved[i][1]);
-            try std.testing.expectEqual(take * pages.rowBytes(part), saved[i][2]);
+            try std.testing.expectEqual(take * pages.rowBytes(kv, part), saved[i][2]);
             r += take;
         }
     };
@@ -124,6 +132,7 @@ test "paged snapshots: a failed copy drains before freeing the snapshot destinat
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
     var f: Fixture = undefined;
     f.ids = .{ 7, 2, 11, 0 };
+    f.format = .bf16;
     f.init(&d);
     var seq = f.seq(&d);
     Fake.fail_copy = 5;
@@ -137,6 +146,7 @@ test "paged snapshots: drop requires context proof when its stream wait fails" {
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
     var f: Fixture = undefined;
     f.ids = .{ 7, 2, 11, 0 };
+    f.format = .bf16;
     f.init(&d);
     var seq = f.seq(&d);
     const kept = try snap.save(std.testing.allocator, &d, stream, &seq, null);
@@ -147,10 +157,16 @@ test "paged snapshots: drop requires context proof when its stream wait fails" {
 }
 
 test "paged snapshots: the pooled MTP head occupies the thirteenth layer with the same logical byte order" {
+    // the head's rows in the pages' format, bf16 or fp8
+    for ([_]Kv{ .bf16, .fp8 }) |kv| try pooledHead(kv);
+}
+
+fn pooledHead(kv: Kv) !void {
     var d = Fake.driver();
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
     var f: Fixture = undefined;
     f.ids = .{ 7, 2, 11, 0 };
+    f.format = kv;
     f.init(&d);
     var seq = f.seq(&d);
     var p = f.paged(&d);
@@ -159,6 +175,7 @@ test "paged snapshots: the pooled MTP head occupies the thirteenth layer with th
     const Draft = @import("cuda_mtp_draft.zig").Draft;
     var head = try Draft.initIn(std.testing.allocator, &d, 200, 8, 16, &p, 0xa000_0000, Draft.runBytes(8, 16));
     defer head.deinit();
+    try std.testing.expectEqual(kv, head.kv);
     head.len = seq.fed;
     const kept = try snap.save(std.testing.allocator, &d, stream, &seq, &head);
     defer snap.drop(std.testing.allocator, stream, kept);
@@ -177,7 +194,7 @@ test "paged snapshots: the pooled MTP head occupies the thirteenth layer with th
         while (row < count) : (i += 1) {
             const take = @min(per, count - row);
             try std.testing.expectEqual(p.rowAt(wt.attn_n, part, row), saved[i][1]);
-            try std.testing.expectEqual(take * pages.rowBytes(part), saved[i][2]);
+            try std.testing.expectEqual(take * pages.rowBytes(kv, part), saved[i][2]);
             row += take;
         }
     }
@@ -187,7 +204,7 @@ test "paged snapshots: the pooled MTP head occupies the thirteenth layer with th
         try std.testing.expectEqual(kept.buf.ptr + off, copy[0]);
         off += copy[2];
     }
-    try std.testing.expectEqual(@as(u64, snap.bytes(150, true, .full)), off);
+    try std.testing.expectEqual(@as(u64, snap.bytesKv(150, .full, kv, kv)), off);
     Fake.n = 0;
     seq.fed = 0;
     try snap.restore(stream, &seq, &head, kept);

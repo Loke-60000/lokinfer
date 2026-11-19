@@ -26,6 +26,7 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
             r.engine.eos = 7;
             r.engine.chunk = 16;
             r.engine.round_graph = .{};
+            r.engine.kv = .bf16;
             r.engine.heads = .full;
             r.ids = .{1};
             r.head = undefined;
