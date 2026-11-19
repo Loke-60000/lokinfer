@@ -102,9 +102,9 @@ pub fn View(comptime F: type) type {
             return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and st.kv == .bf16;
         }
 
-        /// What else the states depend on: whether the MTP head's rows are part of them.
-        pub fn facts(c: *const Target) [1]u64 {
-            return .{@intFromBool(c.head != null)};
+        /// What else the states depend on: whether the MTP head's rows are part of them, and TENSORFOLD_ABLATE's file.
+        pub fn facts(c: *const Target) [2]u64 {
+            return .{ @intFromBool(c.head != null), if (c.engine.abl) |a| a.hash else 0 };
         }
 
         /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).

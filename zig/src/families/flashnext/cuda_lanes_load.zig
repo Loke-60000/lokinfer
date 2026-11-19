@@ -21,6 +21,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (o.segments != 1) return error.UnsupportedOption;
     if (o.tp != 1 and o.tp != 2) return error.FlashNextRanksOverTwo;
     if (o.rank >= o.tp) return error.BadRank;
+    try @import("cuda_ablate.zig").check(o.tp); // TENSORFOLD_ABLATE, one rank
     // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
     const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
@@ -81,6 +82,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         own.engine.collective = &r.collective;
         try r.afterLoad(io, ctx, own.stream);
     }
+    own.engine.abl = try @import("cuda_ablate.zig").Ablation.fromEnv(gpa, io, driver);
     const e = own.engine;
     if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
     if (o.vision) |limits| {
@@ -157,6 +159,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .target = own,
         .own_glue = own.set == null,
         .follow = if (o.rank != 0) F.follow else null,
+        .ablate = own.engine.abl != null,
     };
 }
 

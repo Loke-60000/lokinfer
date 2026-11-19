@@ -9,6 +9,9 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
+        error.AblateNeedsOneRank, error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
+        error.AblateFileMissesDirections, error.AblateFileMissesLambdas, error.AblateFileMissesFirstLayer => explain(err),
+        error.AblateLambdaShape, error.AblateFirstLayerShape, error.BadAblateScale => explain(err),
         else => null,
     };
 }
@@ -29,6 +32,9 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.UnsupportedLearningFormat => "--slide requires the affine 4-bit group-32 single-rank Flash Next checkpoint",
         error.Fp8KvUnsupported => "--kv-cache fp8 runs on Flash Next's own glue on one rank: serve it without --tp, --slide or TENSORFOLD_CUDA_KERNELS, or without --kv-cache fp8",
         error.TrainingOnCapturedGlue => "--slide trains on Flash Next's own glue: serve it without TENSORFOLD_CUDA_KERNELS",
+        error.AblateNeedsOneRank => "TENSORFOLD_ABLATE applies on one rank: serve it without --tp, or unset TENSORFOLD_ABLATE",
+        error.BadAblateScale => "TENSORFOLD_ABLATE_SCALE takes a finite number (1: the file's strengths)",
+        error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal, error.AblateFileMissesDirections, error.AblateFileMissesLambdas, error.AblateFileMissesFirstLayer, error.AblateLambdaShape, error.AblateFirstLayerShape => "TENSORFOLD_ABLATE's file takes `directions` [k, 2560] fp32 orthonormal rows (k <= 4), `lam_attn` and `lam_shared` [k] fp32 and `first_layer` [1] int64 under 48; the log names the file",
     };
 }
 

@@ -83,6 +83,8 @@ pub const Request = struct {
     memory_query: []const u32 = &.{},
     /// Leading prompt tokens to strip when memory fires (e.g. an empty template system header).
     memory_strip: u32 = 0,
+    /// TENSORFOLD_ABLATE_MODEL's request on an ``Info.ablate`` engine: its rows get the abliteration (``ablated``).
+    ablate: bool = false,
 
     /// The cache-tenant identity: null for an unsalted request, the exact numeric salt otherwise.
     pub fn cacheSalt(r: *const Request) ?u64 {
@@ -97,6 +99,14 @@ pub const Request = struct {
     /// No token is drawn: the backend answers from the prompt's rows (an embedding or a readout).
     pub fn promptOnly(r: *const Request) bool {
         return r.embedding != null or r.readout != null;
+    }
+
+    /// Asks for the abliteration, its states keyed apart: it never resumes a stock request's, nor a stock request its.
+    pub fn ablated(r: *Request, a: std.mem.Allocator) !void {
+        const key = try a.dupe(u32, r.cacheKey());
+        if (key.len > 0) key[0] = 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(0x61626c6174, std.mem.asBytes(&key[0])) & 0x7fff_ffff));
+        r.cache_key = key;
+        r.ablate = true;
     }
 
     /// The prompt length its kept states count as: its own, or for a warm pass the request whose reply it prefills.

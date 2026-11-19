@@ -195,6 +195,8 @@ pub const Info = struct {
     folded_memory: bool = false,
     /// Whether a request's caches fit beside the running streams' now (null: a free lane does); else it waits in order.
     admit: ?Admit = null,
+    /// The engine loaded TENSORFOLD_ABLATE and applies ``Request.ablate``.
+    ablate: bool = false,
     /// A byte budget each request promises its caches from as it is admitted (null: none); never beside `admit`.
     ledger: ?Ledger = null,
     /// --execution-witness: this engine's attestation of its supported path (null: an unsupported path).

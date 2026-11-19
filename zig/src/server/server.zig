@@ -53,6 +53,13 @@ pub fn nameStructure(format: ?[]const u8, request: *api.Request) void {
     if (request.structure) |*st| st.field = name;
 }
 
+/// Whether the request's model id is TENSORFOLD_ABLATE_MODEL's.
+pub fn asksAblation(config: Config, f: Value) bool {
+    const id = config.ablate_model orelse return false;
+    const m = f.get("model") orelse return false;
+    return m == .string and std.mem.eql(u8, m.string, id);
+}
+
 pub const Server = struct {
     gpa: Allocator,
     io: std.Io,

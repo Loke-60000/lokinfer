@@ -18,6 +18,7 @@ const moe_native = @import("cuda_moe_native.zig");
 const zs = @import("cuda_zero_slice.zig");
 const ops = @import("cuda_batch_ops.zig");
 const split_lane = @import("cuda_split_lane.zig");
+const ablate = @import("cuda_ablate.zig");
 
 const layers_n = wt.layers_n;
 const linear_n = wt.linear_n;
@@ -490,6 +491,7 @@ pub fn Pass(comptime Tri: type) type {
             @memset(pos, 0);
             for (0..blocks) |b| pos[4 * b] = @intCast(if (self.lanes.len > 0) self.lanes[b].pos else self.pos0 + b * att_rows);
             try self.upload(s.pos, std.mem.sliceAsBytes(pos));
+            try ablate.stage(self, n);
             self.lanes_attn = batch_lanes.useAttn(self, n);
             if (self.lanes_attn) try batch_lanes.stageAttn(self);
             if (!self.prepared) try s.uploaded();
@@ -556,6 +558,7 @@ pub fn Pass(comptime Tri: type) type {
                 } else {
                     try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
                 }
+                try ablate.mixer(self, layer);
                 if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
                 const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
                 self.zero_slices = false;
@@ -568,6 +571,7 @@ pub fn Pass(comptime Tri: type) type {
                     try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
                 }
                 try self.moeBlockKeep(lw, keep);
+                try ablate.shared(self, layer);
                 try self.moeAdds(layer, keep);
                 self.pending = layer;
             }
@@ -603,4 +607,5 @@ pub fn Pass(comptime Tri: type) type {
 
 test {
     _ = @import("cuda_paging_batch_test.zig");
+    _ = ablate;
 }
