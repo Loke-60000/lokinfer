@@ -321,6 +321,7 @@ pub const Scratch = struct {
     hc_part_bytes: usize = 0,
     inv: u64 = 0,
     dummy: u64 = 0,
+    who: u64 = 0, // each row's abliteration [cap] i32, set where a row's request asks (cuda_ablate.zig)
     /// Pinned host copies of what a pass uploads (ids, positions, n-gram rows and sums), owned until the copies land.
     host: ?cuda.HostBuffer = null,
     /// The uploads from `host` and the event recorded after a pass's last one: the next pass waits before writing it.
@@ -396,7 +397,7 @@ pub const Scratch = struct {
         n += pairs * moe_w * 2 + pairs * dims * 4 + cap * dims * 2;
         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
-        n += cap * dims * 4 + cap * pocket_stride * 4;
+        n += cap * dims * 4 + cap * pocket_stride * 4 + cap * 4;
         n += cap * out_k * 4 + cap * dims * 6;
         return n;
     }
@@ -489,6 +490,7 @@ pub const Scratch = struct {
         try s.bufs.items[s.bufs.items.len - 1].uploadAsync(0, std.mem.sliceAsBytes(&inv), stream.handle);
         s.dummy = try s.add(gpa, d, 4096);
         try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
+        s.who = try s.add(gpa, d, cap * 4);
         try stream.synchronize();
         s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
         s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
@@ -532,6 +534,7 @@ pub const SeqState = struct {
     pg: @import("cuda_glue.zig").Pg = .{},
     /// The format of kc and vc (cuda_kv.zig): bf16 rows, or --kv-cache fp8's codes and scales.
     kv: @import("cuda_kv.zig").Kv = .bf16,
+    ablate: bool = false, // the request asked for the abliteration (cuda_ablate.zig)
 };
 
 pub const scoreStride = sizes.scoreStride;
@@ -553,6 +556,7 @@ pub const Model = struct {
     ngram: *const ple.Ngram,
     /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
     pocket: ?MoeAdd = null,
+    abl: ?*const @import("cuda_ablate.zig").Ablation = null, // TENSORFOLD_ABLATE's directions (the engine owns them)
 };
 
 /// The rows' n-gram embeddings, gathered on a host thread while the GPU embeds and runs layer 0.

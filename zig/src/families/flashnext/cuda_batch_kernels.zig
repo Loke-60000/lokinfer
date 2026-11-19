@@ -94,6 +94,7 @@ pub const Kernels = struct {
     /// Each sparse row's top blocks (attention._select / _select_tiles), native.
     select: cuda.Function,
     select_lanes: cuda.Function,
+    ablate: cuda.Function, // an asking row's writer outputs corrected (cuda_ablate.zig)
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -136,6 +137,7 @@ pub const Kernels = struct {
         k.shift = try k.batch.function("fn_shift_window");
         k.select = try k.batch.function("fn_qsa_select");
         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
+        k.ablate = try k.batch.function("fn_ablate_rows");
         k.gdn = try Gdn.load(k.batch, "");
         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
         k.front_log = try k.batch.function("fn_gdn_front_log");

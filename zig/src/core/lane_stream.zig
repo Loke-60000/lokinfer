@@ -70,6 +70,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .decode_spans = h.spans(r),
         .decide = r.decide,
         .untaught = r.untaught,
+        .ablate = r.ablate,
         .images = r.images,
         .key = r.cache_key,
     }) catch {

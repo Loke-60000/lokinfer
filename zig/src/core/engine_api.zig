@@ -89,6 +89,8 @@ pub const Request = struct {
     images: []const Image = &.{},
     /// The prompt as the prompt cache matches it (each image's placeholders by its content); empty: ``prompt``.
     cache_key: []const u32 = &.{},
+    /// TENSORFOLD_ABLATE_MODEL's request on an ``Info.ablate`` engine: its rows get the abliteration (``ablated``).
+    ablate: bool = false,
 
     /// The prompt as the prompt cache matches it: an image request's placeholders stand for their images.
     pub fn cacheKey(r: *const Request) []const u32 {
@@ -98,6 +100,14 @@ pub const Request = struct {
     /// No token is drawn: the backend answers from the prompt's rows (an embedding or a readout).
     pub fn promptOnly(r: *const Request) bool {
         return r.embedding != null or r.readout != null;
+    }
+
+    /// Asks for the abliteration, its states keyed apart: it never resumes a stock request's, nor a stock request its.
+    pub fn ablated(r: *Request, a: std.mem.Allocator) !void {
+        const key = try a.dupe(u32, r.cacheKey());
+        if (key.len > 0) key[0] = 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(0x61626c6174, std.mem.asBytes(&key[0])) & 0x7fff_ffff));
+        r.cache_key = key;
+        r.ablate = true;
     }
 
     /// The prompt length its kept states count as: its own, or for a warm pass the request whose reply it prefills.
@@ -229,6 +239,8 @@ pub const Info = struct {
     slide_conversations: bool = false,
     /// Whether a request's caches fit beside the running streams' now (null: a free lane does); else it waits in order.
     admit: ?Admit = null,
+    /// The engine loaded TENSORFOLD_ABLATE and applies ``Request.ablate``.
+    ablate: bool = false,
     /// A byte budget each request promises its caches from as it is admitted (null: none); never beside `admit`.
     ledger: ?Ledger = null,
 

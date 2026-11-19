@@ -144,9 +144,9 @@ pub fn Kept(comptime F: type) type {
             return .{ .hash = std.hash.Wyhash.hash(0x666e, bytes), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
         }
 
-        /// What else the states depend on: whether the MTP head's rows are part of them.
-        pub fn facts(target: *anyopaque) [1]u64 {
-            return .{@intFromBool(of(target).head != null)};
+        /// What else the states depend on: whether the MTP head's rows are part of them, and TENSORFOLD_ABLATE's file.
+        pub fn facts(target: *anyopaque) [2]u64 {
+            return .{ @intFromBool(of(target).head != null), if (of(target).engine.abl) |a| a.hash else 0 };
         }
 
         /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).
