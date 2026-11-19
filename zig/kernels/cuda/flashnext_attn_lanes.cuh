@@ -31,7 +31,7 @@ extern "C" __global__ void __launch_bounds__(256)
                            const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
                            __nv_bfloat16* __restrict__ IQ, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
     const int l = fn_lanes::lane(LI, blockIdx.x);
-    fn_attn_prep_body<false, true>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at(LP, l, 0),
+    fn_attn_prep_body<false, 1>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at(LP, l, 0),
                                    fn_lanes::at(LP, l, 1), IQ, fn_lanes::at(LP, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF,
                                    nullptr, 0, 0, Pg{});
 }
@@ -64,7 +64,7 @@ extern "C" __global__ void __launch_bounds__(128)
                              const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
                              int QSA) {
     const int l = fn_lanes::lane(LI, blockIdx.x);
-    attn_chunks<1, true, false, false, true>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO,
+    attn_chunks<1, true, false, false, 1>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO,
                                              PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 

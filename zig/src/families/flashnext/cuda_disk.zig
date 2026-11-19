@@ -207,7 +207,7 @@ pub fn policyOf(c: anytype) [13]u64 {
 
 test "the image covers a state's device bytes once, its rows split into 256-token blocks, with and without the head" {
     const a = std.testing.allocator;
-    for ([_]Kv{ .bf16, .fp8 }) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 1, 3, 256, 1000, 4137 }) |at| {
+    for (std.enums.values(Kv)) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 1, 3, 256, 1000, 4137 }) |at| {
         var parts: std.ArrayList(rows.image.Part) = .empty;
         defer parts.deinit(a);
         try partsOfKv(kv, at, head, &parts, a);
@@ -229,7 +229,7 @@ test "the image covers a state's device bytes once, its rows split into 256-toke
 
 test "the image's parts are cuda_snap.move's pieces in its order: sizes, offsets and rows, with and without the head" {
     const a = std.testing.allocator;
-    for ([_]Kv{ .bf16, .fp8 }) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 0, 1, 3, 4, 255, 256, 1000, 4136, 4137 }) |at| {
+    for (std.enums.values(Kv)) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 0, 1, 3, 4, 255, 256, 1000, 4136, 4137 }) |at| {
         var parts: std.ArrayList(rows.image.Part) = .empty;
         defer parts.deinit(a);
         try partsOfKv(kv, at, head, &parts, a);

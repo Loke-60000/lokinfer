@@ -323,6 +323,10 @@ test "a stream's pages: its rows and a drafted window, no more than a full windo
     try std.testing.expectEqual(@as(u64, 2048 - 1056), fh.token_bytes - f.token_bytes);
     try std.testing.expectEqual(snap.bytesKv(0, .full, .fp8, .bf16), fh.snap_bytes);
     try std.testing.expectEqual(f.run_bytes, fh.run_bytes);
+    // NVFP4 layers (TF_FLASHNEXT_KV4=all) beside the bf16 head: 448 bytes less a position and layer
+    const n4 = layout(.nvfp4, 40960, 256, .{ .draft_n = 32768, .rows = 1536, .kv = .bf16 }, 0);
+    try std.testing.expectEqual(@as(u64, wt.attn_n * (1056 - 608)), fh.token_bytes - n4.token_bytes);
+    try std.testing.expectEqual(pages.pageBytesOf(.nvfp4, 256, .bf16), n4.pageBytes());
     try std.testing.expect(h.run_bytes >= seqRunBytes() + mtp.Draft.runBytes(32768, 1536));
     try std.testing.expectEqual(@as(usize, 161), mostPages(40960, 256));
     try std.testing.expect(l.pages(40960 + window_rows) <= mostPages(40960, 256));

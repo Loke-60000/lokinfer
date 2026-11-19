@@ -91,6 +91,12 @@ tensorfold-native serve /path/to/checkpoint --temperature 0
   `TF_FLASHNEXT_ATTN_LANES=1` (a round whose lanes hold one format), images and video, the prompt cache and
   `--learn-conversations` (a kept state's head rows on disk in the format a stream takes when it fits; others stay in
   memory). bf16 stays the default.
+- `TF_FLASHNEXT_KV4` (with `--kv-cache fp8` only; refused otherwise) narrows those rows to NVFP4: E2M1 codes two a byte,
+  an e4m3 scale for each 16 values and a power-of-two scale a row, chosen so that nothing saturates and every code reads
+  back as an exact bf16 value. `values` keeps the fp8 keys and stores values as NVFP4 (832 bytes a position and layer,
+  about 15.8 KiB a token with the head in bf16); `all` stores keys as NVFP4 too (608 bytes, about 13.2 KiB). The reads
+  are again the bf16 kernels on the dequantized rows, over every path fp8 covers (contiguous, paged, lanes, images, the
+  prompt cache and its disk tier); unset is the fp8 format above.
 - `--no-drafts` serves without the MTP head; `"draft": false` on a request does the same for that request.
 - `TF_FLASHNEXT_READOUT_ROWS` (default 64, `0` never) is the rows from which the hyper-connection read-out takes the prompt
   tiles. Same bits either way; `128` keeps 16-stream decode rounds on the row kernels, up to 7% quicker on a GB10.

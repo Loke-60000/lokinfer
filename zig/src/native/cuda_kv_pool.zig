@@ -111,6 +111,12 @@ pub fn wrapped(comptime F: type, loaded: anytype, free: u32, stream_bytes: u64, 
     return served(planned, free, if (own) stream_bytes else loaded.stream_bytes, stream_bytes, room);
 }
 
+/// What the startup line calls non-bf16 attention caches: the family's words (Flash Next's TF_FLASHNEXT_KV4), else fp8.
+pub fn cachesName(loaded: anytype, kv8: bool) ?[]const u8 {
+    if (comptime @hasField(@TypeOf(loaded), "kv_caches")) if (loaded.kv_caches) |c| return c;
+    return if (kv8) "fp8" else null;
+}
+
 /// Every stream on the pool's pages, the engine's own window idle (Qwen's TF_QWEN_KV_SHARE and TF_QWEN_KV_PAGES_ALL).
 pub fn allOnPages(loaded: anytype) bool {
     return if (comptime @hasField(@TypeOf(loaded), "all_on_pages")) loaded.all_on_pages else false;
@@ -248,9 +254,9 @@ pub fn report(a: Allocator, l: ?kv_pool.Layout, paged: ?Plan) !void {
 }
 
 /// The startup line's streams and cache.
-pub fn text(comptime F: type, a: Allocator, stream_bytes: u64, l: ?kv_pool.Layout, paged: ?Plan, engine_paged: bool, all_on_pages: bool, window: u64, k: Kept, kv8: bool) ![2][]const u8 {
+pub fn text(comptime F: type, a: Allocator, stream_bytes: u64, l: ?kv_pool.Layout, paged: ?Plan, engine_paged: bool, all_on_pages: bool, window: u64, k: Kept, caches: ?[]const u8) ![2][]const u8 {
     const rows: u64 = if (comptime @hasDecl(F, "window_rows")) F.window_rows else 0; // the plan's windows: window + rows
-    const shape = if (paged) |p| (if (all_on_pages) try std.fmt.allocPrint(a, "all {d} on {d} pages of {d} rows ({d:.2} GiB) as they need them, the engine's own window idle, {d:.0} MiB fixed each", .{ p.lanes, p.pages, l.?.page_tokens, toGib(p.pages * l.?.pageBytes()), @as(f64, @floatFromInt(l.?.fixed_bytes)) / (1 << 20) }) else if (engine_paged) try std.fmt.allocPrint(a, "the engine's own and {d} more taking {d} pages of {d} rows ({d:.2} GiB) as they need them (enough for {d} at a {d}-token window), {d:.0} MiB fixed each", .{ p.lanes - 1, p.pages, l.?.page_tokens, toGib(p.pages * l.?.pageBytes()), p.pages / l.?.pages(window + rows), window, @as(f64, @floatFromInt(l.?.fixed_bytes)) / (1 << 20) }) else try std.fmt.allocPrint(a, "the engine's own at a {d}-token window ({d:.2} GiB, in the model's), {d} more taking {d} pages of {d} rows ({d:.2} GiB) as they need them, {d:.0} MiB fixed each", .{ window, toGib(stream_bytes), p.lanes - 1, p.pages, l.?.page_tokens, toGib(p.pages * l.?.pageBytes()), @as(f64, @floatFromInt(l.?.fixed_bytes)) / (1 << 20) })) else try std.fmt.allocPrint(a, "{d:.2} GiB each at a {d}-token window{s}", .{ toGib(stream_bytes), window, if (kv8) " (fp8 caches)" else "" });
+    const shape = if (paged) |p| (if (all_on_pages) try std.fmt.allocPrint(a, "all {d} on {d} pages of {d} rows ({d:.2} GiB) as they need them, the engine's own window idle, {d:.0} MiB fixed each", .{ p.lanes, p.pages, l.?.page_tokens, toGib(p.pages * l.?.pageBytes()), @as(f64, @floatFromInt(l.?.fixed_bytes)) / (1 << 20) }) else if (engine_paged) try std.fmt.allocPrint(a, "the engine's own and {d} more taking {d} pages of {d} rows ({d:.2} GiB) as they need them (enough for {d} at a {d}-token window), {d:.0} MiB fixed each", .{ p.lanes - 1, p.pages, l.?.page_tokens, toGib(p.pages * l.?.pageBytes()), p.pages / l.?.pages(window + rows), window, @as(f64, @floatFromInt(l.?.fixed_bytes)) / (1 << 20) }) else try std.fmt.allocPrint(a, "the engine's own at a {d}-token window ({d:.2} GiB, in the model's), {d} more taking {d} pages of {d} rows ({d:.2} GiB) as they need them, {d:.0} MiB fixed each", .{ window, toGib(stream_bytes), p.lanes - 1, p.pages, l.?.page_tokens, toGib(p.pages * l.?.pageBytes()), @as(f64, @floatFromInt(l.?.fixed_bytes)) / (1 << 20) })) else try std.fmt.allocPrint(a, "{d:.2} GiB each at a {d}-token window{s}{s}{s}", .{ toGib(stream_bytes), window, if (caches != null) " (" else "", caches orelse "", if (caches != null) " caches)" else "" });
     const placed = comptime @hasDecl(F, "snap_place"); // the startup line says where its prompt states went, and why
     if (k.copied > 0 and k.device) {
         const line = ", a {d:.1} GiB prompt cache in device memory, budgeted as host memory";
@@ -345,14 +351,14 @@ test "kv merge: an integrated GPU's host-budget cache names device memory, unles
     const o: api.Open = .{ .dir = "", .model_type = "q", .prompt_cache_gib = 8, .lanes = 4 };
     const k = kept(Copies, loaded, null, o, 256 << 20, 0, 8 << 30, true);
     try std.testing.expect(k.host and k.device);
-    const shown = (try text(Copies, a, 1 << 30, null, null, false, false, 70000, k, false))[1];
+    const shown = (try text(Copies, a, 1 << 30, null, null, false, false, 70000, k, null))[1];
     try std.testing.expectEqualStrings(", a 8.0 GiB prompt cache in device memory, budgeted as host memory", shown);
     var learning = o;
     learning.learn = "/s";
     learning.learn_conversations = true;
     const disk = kept(Copies, loaded, null, learning, 256 << 20, 0, 8 << 30, true);
     try std.testing.expect(disk.host and !disk.device);
-    const host_line = (try text(Copies, a, 1 << 30, null, null, false, false, 70000, disk, false))[1];
+    const host_line = (try text(Copies, a, 1 << 30, null, null, false, false, 70000, disk, null))[1];
     const host_text = ", a 8.0 GiB prompt cache in host memory with 0 MiB of device staging";
     try std.testing.expectEqualStrings(host_text, host_line);
 }
@@ -377,10 +383,16 @@ test "kv placement: a discrete card keeps prompt states when the asked cache fit
     const shared = .{ .ctx = @as(*anyopaque, &ctx), .host_snaps = false, .snap_bytes = @as(u64, 48 << 20), .layout = @as(?kv_pool.Layout, l), .free_streams = @as(u32, 1) };
     try std.testing.expectEqual(@as(?bool, false), try placeHost(Placing, a, shared, o, 12 << 30, 70000, 0, &problem));
     try std.testing.expectEqual(@as(?bool, true), try placeHost(Fixture, a, card, o, 70 << 30, 70000, 0, &problem));
-    const on_host = (try text(Placing, a, 1 << 30, l, null, false, false, 70000, .{ .snaps = 0, .copied = 8 << 30, .snap_bytes = 48 << 20, .host = true }, false))[1];
+    const on_host = (try text(Placing, a, 1 << 30, l, null, false, false, 70000, .{ .snaps = 0, .copied = 8 << 30, .snap_bytes = 48 << 20, .host = true }, null))[1];
     try std.testing.expect(std.mem.startsWith(u8, on_host, ", prompt states on host, the cache doesn't fit on the card: a 8.0 GiB"));
-    const on_device = (try text(Placing, a, 1 << 30, l, null, false, false, 70000, .{ .snaps = 64, .copied = 13 << 30, .snap_bytes = 48 << 20 }, false))[1];
+    const on_device = (try text(Placing, a, 1 << 30, l, null, false, false, 70000, .{ .snaps = 64, .copied = 13 << 30, .snap_bytes = 48 << 20 }, null))[1];
     try std.testing.expect(std.mem.startsWith(u8, on_device, ", prompt states on device: a prompt cache of 64 snapshot slots"));
+    // the caches' name: the family's own (Flash Next's TF_FLASHNEXT_KV4), else fp8 under --kv-cache fp8
+    try std.testing.expectEqualStrings("NVFP4", cachesName(.{ .kv_caches = @as(?[]const u8, "NVFP4") }, true).?);
+    try std.testing.expectEqualStrings("fp8", cachesName(.{ .kv_caches = @as(?[]const u8, null) }, true).?);
+    try std.testing.expect(cachesName(.{}, false) == null);
+    const each = (try text(Placing, a, 1 << 30, null, null, false, false, 70000, .{ .snaps = 0, .copied = 0, .snap_bytes = 0 }, "NVFP4"))[0];
+    try std.testing.expectEqualStrings("1.00 GiB each at a 70000-token window (NVFP4 caches)", each);
 }
 const Copies = struct {
     pub const snap_save = 1;
@@ -412,10 +424,10 @@ test "kv pages: an engine whose own rows are pages plans a window of them first,
     const floor = 17 * l.pageBytes();
     try std.testing.expectEqual(@as(?Plan, null), try plan(Owned, a, l, floor - 1, o, 8192, &problem, false, true, 0, null));
     try std.testing.expect(std.mem.indexOf(u8, problem, "8192-token window") != null);
-    const shown = (try text(Owned, a, 180 << 20, l, p, true, false, 8192, .{ .snaps = 0, .copied = 4 << 30, .snap_bytes = 0 }, false))[0];
+    const shown = (try text(Owned, a, 180 << 20, l, p, true, false, 8192, .{ .snaps = 0, .copied = 4 << 30, .snap_bytes = 0 }, null))[0];
     try std.testing.expectEqualStrings("the engine's own and 3 more taking 68 pages of 512 rows (0.42 GiB) as they need them (enough for 4 at a 8192-token window), 180 MiB fixed each", shown);
     // TF_QWEN_KV_SHARE: every stream on the pool's pages, the engine's window idle
-    const all = (try text(Owned, a, 180 << 20, l, p, false, true, 8192, .{ .snaps = 0, .copied = 4 << 30, .snap_bytes = 0 }, false))[0];
+    const all = (try text(Owned, a, 180 << 20, l, p, false, true, 8192, .{ .snaps = 0, .copied = 4 << 30, .snap_bytes = 0 }, null))[0];
     try std.testing.expectEqualStrings("all 4 on 68 pages of 512 rows (0.42 GiB) as they need them, the engine's own window idle, 180 MiB fixed each", all);
     try std.testing.expect(allOnPages(.{ .all_on_pages = true }) and !allOnPages(.{ .layout = @as(?kv_pool.Layout, l) }));
     // the unasked cache holds past the four windows' pages this room holds and a fixed part each, not a byte less

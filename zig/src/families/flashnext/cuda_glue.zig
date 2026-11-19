@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const Heads = @import("cuda_heads.zig").Heads;
+const Kv = @import("cuda_kv.zig").Kv;
 
 /// The attention tiles' head width and query heads a KV head (flashnext_attn.cu's HD and QR).
 const tile_head_dim = 256;
@@ -81,7 +82,8 @@ const Fns = struct {
     merge_lanes: cuda.Function,
     chunks_one_paged: cuda.Function,
     fused_paged: cuda.Function,
-    // --kv-cache fp8 (cuda_kv.zig): the same launches over e4m3 rows, contiguous, paged and a shared round's lanes
+    // --kv-cache fp8 (cuda_kv.zig): the same launches over e4m3 rows, contiguous, paged and a shared round's lanes; under
+    // TF_FLASHNEXT_KV4 over its NVFP4 rows instead (the _kv8v4 or _kv4 kernels, Glue.narrow)
     prep_kv8: cuda.Function,
     prep_media_kv8: cuda.Function,
     chunks_kv8: cuda.Function,
@@ -124,11 +126,20 @@ pub const Glue = struct {
     norms: cuda.norms.Norms,
     route: cuda.route_rows.RouteRows,
     f: Fns,
+    /// The narrow caches the _kv8 launches write and read: fp8, or TF_FLASHNEXT_KV4's NVFP4 rows (one format an engine).
+    narrow: Kv = .fp8,
 
     pub fn load(d: *const cuda.Driver) !Glue {
+        return loadFor(d, .fp8);
+    }
+
+    /// The glue whose narrow launches (the _kv8 fields) are format `narrow`'s kernels: fp8's (bf16 loads them too), or
+    /// TF_FLASHNEXT_KV4's NVFP4 twins.
+    pub fn loadFor(d: *const cuda.Driver, narrow: Kv) !Glue {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var g: Glue = undefined;
         g.mixed = mixedFromEnv();
+        g.narrow = if (narrow == .bf16) .fp8 else narrow;
         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
         errdefer g.hc.unload();
         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
@@ -186,16 +197,16 @@ pub const Glue = struct {
             .merge_lanes = try g.attn.function("fn_attn_merge_lanes"),
             .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_paged"),
             .fused_paged = try g.attn.function("fn_attn_fused_paged"),
-            .prep_kv8 = try g.attn.function("fn_attn_prep_kv8"),
-            .prep_media_kv8 = try g.attn.function("fn_attn_prep_media_kv8"),
-            .chunks_kv8 = try g.attn.function("fn_attn_chunks_kv8"),
-            .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
-            .prep_paged_kv8 = try g.attn.function("fn_attn_prep_paged_kv8"),
-            .prep_media_paged_kv8 = try g.attn.function("fn_attn_prep_media_paged_kv8"),
-            .chunks_paged_kv8 = try g.attn.function("fn_attn_chunks_paged_kv8"),
-            .fused_paged_kv8 = try g.attn.function("fn_attn_fused_paged_kv8"),
-            .prep_lanes_kv8 = try g.attn.function("fn_attn_prep_lanes_kv8"),
-            .chunks_lanes_kv8 = try g.attn.function("fn_attn_chunks_lanes_kv8"),
+            .prep_kv8 = try narrowFn(g.attn, narrow, "fn_attn_prep"),
+            .prep_media_kv8 = try narrowFn(g.attn, narrow, "fn_attn_prep_media"),
+            .chunks_kv8 = try narrowFn(g.attn, narrow, "fn_attn_chunks"),
+            .fused_kv8 = try narrowFn(g.attn, narrow, "fn_attn_fused"),
+            .prep_paged_kv8 = try narrowFn(g.attn, narrow, "fn_attn_prep_paged"),
+            .prep_media_paged_kv8 = try narrowFn(g.attn, narrow, "fn_attn_prep_media_paged"),
+            .chunks_paged_kv8 = try narrowFn(g.attn, narrow, "fn_attn_chunks_paged"),
+            .fused_paged_kv8 = try narrowFn(g.attn, narrow, "fn_attn_fused_paged"),
+            .prep_lanes_kv8 = try narrowFn(g.attn, narrow, "fn_attn_prep_lanes"),
+            .chunks_lanes_kv8 = try narrowFn(g.attn, narrow, "fn_attn_chunks_lanes"),
         };
         try g.f.chunks.allowDynamicShared(chunkSmem(1));
         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
@@ -211,6 +222,16 @@ pub const Glue = struct {
         try g.f.fused_paged_kv8.allowDynamicShared(oneSmem());
         try g.f.chunks_lanes_kv8.allowDynamicShared(oneSmem());
         return g;
+    }
+
+    /// A narrow cache kernel by its bf16 name: the _kv8 twin, or TF_FLASHNEXT_KV4's _kv8v4 or _kv4 (the same arguments,
+    /// the caches as cuda_kv.zig's rows).
+    fn narrowFn(m: cuda.Module, kv: Kv, comptime name: [:0]const u8) !cuda.Function {
+        return m.function(switch (kv) {
+            .bf16, .fp8 => name ++ "_kv8",
+            .fp8_nvfp4 => name ++ "_kv8v4",
+            .nvfp4 => name ++ "_kv4",
+        });
     }
 
     pub fn deinit(g: *Glue) void {
@@ -309,7 +330,8 @@ pub const Glue = struct {
     }
 
     /// attnPrep into fp8 caches (cuda_kv.zig): kc [cap, kv_heads, 272] and vc [cap, kv_heads, 256] bytes, each KV head's
-    /// key and value row quantized with its own power-of-two scales by the head's program. Through the page table when
+    /// key and value row quantized with its own power-of-two scales by the head's program (TF_FLASHNEXT_KV4: the NVFP4
+    /// rows of cuda_kv4.zig, Glue.narrow's). Through the page table when
     /// `pg` has one (cuda_pages.zig: a page's slot holds its positions' fp8 key rows, then their value rows).
     pub fn attnPrepKv8(g: *const Glue, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
         if (wt.head_dim != tile_head_dim) return error.RowShape;

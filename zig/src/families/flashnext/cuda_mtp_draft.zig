@@ -155,7 +155,7 @@ pub const Draft = struct {
 
     /// The head's cache rows for `cap` positions in format `kv`: keys, values (cuda_kv.zig for fp8), indexer keys, pooled.
     fn headBytes(cap: usize, kv: kv_format.Kv) usize {
-        const kvb = if (kv == .fp8) cap * kv.kvRow() else 2 * sizes.kvBytes(cap, head_heads);
+        const kvb = if (kv != .bf16) cap * kv.kvRow() else 2 * sizes.kvBytes(cap, head_heads);
         return kvb + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
     }
 
@@ -203,10 +203,10 @@ pub const Draft = struct {
 
     /// The head cache's key and value rows of one position in format `kv`.
     fn keyRow(kv: kv_format.Kv) usize {
-        return if (kv == .fp8) kv.keyRow() else head_heads.kvRow();
+        return if (kv != .bf16) kv.keyRow() else head_heads.kvRow();
     }
     fn valueRow(kv: kv_format.Kv) usize {
-        return if (kv == .fp8) kv.valueRow() else head_heads.kvRow();
+        return if (kv != .bf16) kv.valueRow() else head_heads.kvRow();
     }
 
     /// init with the head's cache in format `kv`.
@@ -443,4 +443,7 @@ test "a head cache in fp8 takes 1,056 + 256 bytes a position, its pooled blocks 
         try std.testing.expectEqual(cap * (2048 - 1056), Draft.bytesKv(cap, 100, 64, .full, .bf16) - Draft.bytesKv(cap, 100, 64, .full, .fp8));
     }
     try std.testing.expectEqual(@as(usize, 1056 + 256), Draft.bytesKv(6, 1, 1, .full, .fp8) - Draft.bytesKv(5, 1, 1, .full, .fp8));
+    // in the main caches' NVFP4 rows (TF_FLASHNEXT_HEAD_KV=fp8 under TF_FLASHNEXT_KV4)
+    try std.testing.expectEqual(@as(usize, 832 + 256), Draft.bytesKv(6, 1, 1, .full, .fp8_nvfp4) - Draft.bytesKv(5, 1, 1, .full, .fp8_nvfp4));
+    try std.testing.expectEqual(@as(usize, 608 + 256), Draft.bytesKv(6, 1, 1, .full, .nvfp4) - Draft.bytesKv(5, 1, 1, .full, .nvfp4));
 }

@@ -72,20 +72,20 @@ const Fake = struct {
         try std.testing.expectEqual(flash.kv_format.Kv.bf16, C.kv);
         C.fused += 1;
     }
-    // --kv-cache fp8: the same routes into e4m3 rows, contiguous or through the same page table
+    // --kv-cache fp8 and TF_FLASHNEXT_KV4: the same routes into e4m3 or NVFP4 rows, contiguous or through the same page table
     pub fn attnPrepKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
-        try std.testing.expectEqual(flash.kv_format.Kv.fp8, C.kv);
+        try std.testing.expect(C.kv != .bf16);
         C.kv8 += 1;
     }
     pub fn attnChunksKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
-        try std.testing.expectEqual(flash.kv_format.Kv.fp8, C.kv);
+        try std.testing.expect(C.kv != .bf16);
         C.chunks += 1;
     }
     pub fn attnFusedKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
-        try std.testing.expectEqual(flash.kv_format.Kv.fp8, C.kv);
+        try std.testing.expect(C.kv != .bf16);
         C.fused += 1;
     }
     pub fn hcNormalize(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
@@ -109,7 +109,7 @@ const Fake = struct {
 fn fun(d: *const cuda.Driver, id: usize) cuda.Function {
     return .{ .d = d, .handle = @ptrFromInt(id) };
 }
-test "paged grouped prompts: every current attention route receives the sequence page table, bf16 or fp8 rows" {
+test "paged grouped prompts: every current attention route receives the sequence page table, in every cache format" {
     const P = B.Pass(Fake);
     const LayerPtr = @typeInfo(@TypeOf(P.attnBlock)).@"fn".param_types[1].?;
     const Layer = @typeInfo(LayerPtr).pointer.child;
@@ -178,7 +178,7 @@ test "paged grouped prompts: every current attention route receives the sequence
     p.seq.pooled = &buffers;
     p.seq.scores = 0xc000;
     const modes = [_]flash.Pg{ .{}, .{ .pt = 0x50000, .ps = 12 * 48 * 1184, .ptok = 48 } };
-    for ([_]flash.kv_format.Kv{ .bf16, .fp8 }) |kv| for (modes) |pg| for ([_]usize{ 1, 16, 17, 256, 257, 1024, 1025, 4096 }) |rows| {
+    for (std.enums.values(flash.kv_format.Kv)) |kv| for (modes) |pg| for ([_]usize{ 1, 16, 17, 256, 257, 1024, 1025, 4096 }) |rows| {
         C.mode = 0;
         C.bits = 0;
         C.expected_pg = pg;
@@ -188,7 +188,7 @@ test "paged grouped prompts: every current attention route receives the sequence
         p.seq.pg = pg;
         p.seq.kv = kv;
         try p.attnBlock(&lw, 0);
-        try std.testing.expectEqual(@intFromBool(kv == .fp8), C.kv8);
+        try std.testing.expectEqual(@intFromBool(kv != .bf16), C.kv8);
         const fused = rows > 256;
         try std.testing.expectEqual(if (fused) (rows + 1023) / 1024 else @as(usize, 0), C.fused);
         const old = if (fused) @as(usize, 0) else (rows + 255) / 256;
