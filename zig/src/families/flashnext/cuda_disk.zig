@@ -6,13 +6,14 @@ const lanes = @import("lanes");
 const snap = @import("cuda_snap.zig");
 const rows = api.prompt_cache.rows;
 const sh = snap.shape;
+const Kv = @import("cuda_kv.zig").Kv;
 const Allocator = std.mem.Allocator;
 
 const words = 32; // the n-gram history, the position, whether the MTP head's rows follow
 const Words = extern struct { history: [2]i64, at: u64, head: u64 };
 
 /// An engine's --kv-cache format (bf16 where it keeps none, as the host fakes).
-fn kvOf(e: anytype) @import("cuda_kv.zig").Kv {
+fn kvOf(e: anytype) Kv {
     const T = @TypeOf(e);
     const S = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
     return if (@hasField(S, "kv")) e.kv else .bf16;
@@ -20,17 +21,23 @@ fn kvOf(e: anytype) @import("cuda_kv.zig").Kv {
 
 /// The image's parts at `at`: words, DeltaNet tails and states, each attention piece by layer, the tail, the head's.
 pub fn partsOf(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
+    try partsOfKv(.bf16, at, if (head) .bf16 else null, out, a);
+}
+
+/// partsOf with the attention rows in format `kv` (--kv-cache) and the head's, when `head_kv` is not null, in its own.
+pub fn partsOfKv(kv: Kv, at: u32, head_kv: ?Kv, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
     try out.append(a, .{ .bytes = words });
     try out.append(a, .{ .bytes = sh.linear * sh.conv });
     try out.append(a, .{ .bytes = sh.linear * sh.state });
-    try attention(at, sh.attn, out, a);
+    try attention(kv, at, sh.attn, out, a);
     try out.append(a, .{ .bytes = sh.tail });
-    if (head) try attention(at, 1, out, a);
+    if (head_kv) |hk| try attention(hk, at, 1, out, a);
 }
 
 /// As cuda_snap.zig's move lays them: every layer's keys, then values, indexer keys, and pooled rows of `ratio`.
-fn attention(at: u32, layers: usize, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
-    for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.kv_row, .row = sh.kv_row });
+fn attention(kv: Kv, at: u32, layers: usize, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
+    for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * kv.keyRow(), .row = @intCast(kv.keyRow()) });
+    for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * kv.valueRow(), .row = @intCast(kv.valueRow()) });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.index_row, .row = sh.index_row });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at / sh.ratio) * sh.index_row, .row = sh.index_row, .per = sh.ratio });
 }
@@ -46,8 +53,16 @@ pub fn Kept(comptime F: type) type {
             return @ptrCast(@alignCast(ptr));
         }
 
+        /// The formats of the attention rows and of the head's (null: this server does not draft) a state on disk holds:
+        /// the engine's --kv-cache, and the head cache's a stream takes whenever it fits (cuda_mtp_draft.zig headPreferred).
+        fn formats(c: *const F.Cuda) struct { Kv, ?Kv } {
+            const kv = kvOf(c.engine);
+            return .{ kv, if (c.head != null) @import("cuda_mtp_draft.zig").headPreferred(kv) else null };
+        }
+
         fn parts(ptr: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
-            try partsOf(at, of(ptr).head != null, out, a);
+            const kv, const head_kv = formats(of(ptr));
+            try partsOfKv(kv, at, head_kv, out, a);
         }
 
         fn copy(c: *F.Cuda, st: *snap.Snap, ranges: []const rows.image.Range, host: []u8, out: bool) !void {
@@ -92,19 +107,20 @@ pub fn Kept(comptime F: type) type {
         /// A device buffer for `at` tokens with the head's rows if this server drafts, filled by `scatter`.
         fn blank(ptr: *anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
             const c = of(ptr);
-            // the disk image is bf16 rows (snap.shape): --kv-cache fp8 states stay in memory only
-            if (kvOf(c.engine) != .bf16) return error.KvFormat;
-            const head = c.head != null;
+            const kv, const head_kv = formats(c);
             const st = try c.gpa.create(snap.Snap);
             errdefer c.gpa.destroy(st);
-            st.* = .{ .buf = try cuda.DeviceBuffer.alloc(c.engine.driver, snap.bytes(at, head, .full)), .at = at, .history = .{ 0, 0 }, .head = head };
+            st.* = .{ .buf = try cuda.DeviceBuffer.alloc(c.engine.driver, snap.bytesKv(at, .full, kv, head_kv)), .at = at, .history = .{ 0, 0 }, .head = head_kv != null, .kv = kv, .head_kv = head_kv orelse .bf16 };
             return @ptrCast(st);
         }
 
-        /// A state from a stream that did not draft lacks the head's rows this server's parts name: it stays off disk.
+        /// A state from a stream that did not draft lacks the head's rows this server's parts name, and one whose head's
+        /// rows are in another format (a stream near the full window keeps them in the main one): it stays off disk.
         fn whole(ptr: *anyopaque, saved: api.prompt_cache.Saved) bool {
             const st: *const snap.Snap = @ptrCast(@alignCast(saved));
-            return st.head == (of(ptr).head != null) and st.rank_id == 0 and st.heads.eql(.full) and st.kv == .bf16;
+            const kv, const head_kv = formats(of(ptr));
+            if (st.head != (head_kv != null) or st.rank_id != 0 or !st.heads.eql(.full) or st.kv != kv) return false;
+            return if (head_kv) |hk| st.head_kv == hk else true;
         }
 
         /// A fixed prompt's state at a mark inside its last chunk, hashed, and the prompt rate it took.
@@ -191,23 +207,34 @@ pub fn policyOf(c: anytype) [13]u64 {
 
 test "the image covers a state's device bytes once, its rows split into 256-token blocks, with and without the head" {
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |head| for ([_]u32{ 1, 3, 256, 1000, 4137 }) |at| {
+    for ([_]Kv{ .bf16, .fp8 }) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 1, 3, 256, 1000, 4137 }) |at| {
         var parts: std.ArrayList(rows.image.Part) = .empty;
         defer parts.deinit(a);
-        try partsOf(at, head, &parts, a);
+        try partsOfKv(kv, at, head, &parts, a);
         try std.testing.expect(rows.image.valid(parts.items, at, rows.block_tokens));
-        try std.testing.expectEqual(words + snap.bytes(at, head, .full), rows.image.imageBytes(parts.items));
+        try std.testing.expectEqual(words + snap.bytesKv(at, .full, kv, head), rows.image.imageBytes(parts.items));
     };
+    // the bf16 image is the one partsOf always named
+    for ([_]bool{ false, true }) |head| {
+        var x: std.ArrayList(rows.image.Part) = .empty;
+        defer x.deinit(a);
+        var y: std.ArrayList(rows.image.Part) = .empty;
+        defer y.deinit(a);
+        try partsOf(1000, head, &x, a);
+        try partsOfKv(.bf16, 1000, if (head) .bf16 else null, &y, a);
+        try std.testing.expectEqualSlices(rows.image.Part, x.items, y.items);
+        for (x.items[3..][0 .. 2 * sh.attn]) |p| try std.testing.expectEqual(@as(u32, @intCast(sh.kv_row)), p.row);
+    }
 }
 
 test "the image's parts are cuda_snap.move's pieces in its order: sizes, offsets and rows, with and without the head" {
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |head| for ([_]u32{ 0, 1, 3, 4, 255, 256, 1000, 4136, 4137 }) |at| {
+    for ([_]Kv{ .bf16, .fp8 }) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 0, 1, 3, 4, 255, 256, 1000, 4136, 4137 }) |at| {
         var parts: std.ArrayList(rows.image.Part) = .empty;
         defer parts.deinit(a);
-        try partsOf(at, head, &parts, a);
+        try partsOfKv(kv, at, head, &parts, a);
         try std.testing.expectEqual(@as(u64, words), parts.items[0].bytes);
-        const o = snap.order(at, head, .full);
+        const o = snap.orderKv(at, .full, kv, head);
         var i: usize = 1;
         var off: u64 = words; // the image's offset; move's buffer offset is this less the words
         var moved: u64 = 0;
@@ -232,7 +259,7 @@ test "the image's parts are cuda_snap.move's pieces in its order: sizes, offsets
             }
         }
         try std.testing.expectEqual(parts.items.len, i);
-        try std.testing.expectEqual(@as(u64, snap.bytes(at, head, .full)), moved);
+        try std.testing.expectEqual(@as(u64, snap.bytesKv(at, .full, kv, head)), moved);
         try std.testing.expectEqual(rows.image.imageBytes(parts.items), off);
     };
 }

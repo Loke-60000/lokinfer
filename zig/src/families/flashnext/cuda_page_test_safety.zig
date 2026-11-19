@@ -74,11 +74,11 @@ test "diagnostic pages: rejected host IDs or device table allocation queues no f
     var d = Fake.driver();
     const stream: cuda.Stream = .{ .d = &d, .handle = Fake.handle };
     var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, pages.testPages(fail.allocator(), &d, stream, 17, 16));
+    try std.testing.expectError(error.OutOfMemory, pages.testPages(fail.allocator(), &d, stream, .bf16, 17, 16));
     try std.testing.expect(Fake.fills == 0 and !Fake.pending and !Fake.early_free);
     d = Fake.driver();
     Fake.fail_alloc = 2;
-    try std.testing.expectError(error.NotReady, pages.testPages(std.testing.allocator, &d, stream, 17, 16));
+    try std.testing.expectError(error.NotReady, pages.testPages(std.testing.allocator, &d, stream, .bf16, 17, 16));
     try std.testing.expect(Fake.fills == 0 and !Fake.pending and !Fake.early_free);
 }
 
@@ -88,7 +88,7 @@ test "diagnostic pages: upload and final wait errors prove completion before fre
         const stream: cuda.Stream = .{ .d = &d, .handle = Fake.handle };
         Fake.fail_copy = !failed_wait;
         Fake.fail_wait = failed_wait;
-        try std.testing.expectError(error.NotReady, pages.testPages(std.testing.allocator, &d, stream, 17, 16));
+        try std.testing.expectError(error.NotReady, pages.testPages(std.testing.allocator, &d, stream, .bf16, 17, 16));
         try std.testing.expect(!Fake.pending and !Fake.early_free and !Fake.wrong_stream);
         try std.testing.expectEqual(@as(usize, @intFromBool(failed_wait)), Fake.contexts);
     }
@@ -97,7 +97,7 @@ test "diagnostic pages: upload and final wait errors prove completion before fre
 test "diagnostic pages: initialization and deinit complete on the owning stream before returning or freeing" {
     var d = Fake.driver();
     const stream: cuda.Stream = .{ .d = &d, .handle = Fake.handle };
-    var p = try pages.testPages(std.testing.allocator, &d, stream, 49, 48);
+    var p = try pages.testPages(std.testing.allocator, &d, stream, .bf16, 49, 48);
     try std.testing.expect(!Fake.pending and !Fake.wrong_stream);
     try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, p.ids);
     Fake.pending = true;
@@ -110,13 +110,13 @@ test "diagnostic pages: initialization and deinit complete on the owning stream 
 test "diagnostic pages: malformed or oversized sizes and capacities refuse before allocation" {
     for ([_]usize{ 0, 6, wt.window + 4, std.math.maxInt(usize) }) |tokens| {
         try std.testing.expect(!pages.valid(tokens));
-        try std.testing.expectError(error.BadFlashNextPageTest, pages.checkedLayout(17, tokens));
+        try std.testing.expectError(error.BadFlashNextPageTest, pages.checkedLayout(.bf16, 17, tokens));
     }
     for ([_]usize{ 0, wt.window + 1, std.math.maxInt(usize) }) |cap| {
-        try std.testing.expectError(error.BadFlashNextPageTest, pages.checkedLayout(cap, 16));
+        try std.testing.expectError(error.BadFlashNextPageTest, pages.checkedLayout(.bf16, cap, 16));
     }
     for ([_]usize{ 4, 8, 16, 48, wt.window }) |tokens| {
-        const l = try pages.checkedLayout(wt.window, tokens);
+        const l = try pages.checkedLayout(.bf16, wt.window, tokens);
         try std.testing.expect(l.pages > 0 and l.arena / 2 <= std.math.maxInt(i64));
         try std.testing.expectEqual(l.arena + l.table, l.total);
     }
@@ -124,9 +124,9 @@ test "diagnostic pages: malformed or oversized sizes and capacities refuse befor
 
 test "diagnostic pages: admission includes full final pages and the device table" {
     const cap = 49;
-    const l = try pages.checkedLayout(cap, 48);
+    const l = try pages.checkedLayout(.bf16, cap, 48);
     try std.testing.expectEqual(@as(usize, 2), l.pages);
-    try std.testing.expectEqual(2 * pages.pageBytes(48), l.arena);
+    try std.testing.expectEqual(2 * pages.pageBytes(.bf16, 48), l.arena);
     try std.testing.expectEqual(@as(usize, 8), l.table);
     const contiguous = wt.attn_n * (cap * (2 * wt.kv_heads * wt.head_dim * 2 + wt.index_dim * 2) + prompt.pooledBytes(cap));
     try std.testing.expectEqual(prompt.seqBytes(cap, .full) - contiguous + l.total, try prompt.seqBytesPaged(cap, 48, .full));

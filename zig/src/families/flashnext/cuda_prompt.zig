@@ -96,6 +96,7 @@ const sizes = @import("cuda_seq_bytes.zig");
 pub const seqBytes = sizes.seqBytes;
 pub const seqBytesFor = sizes.seqBytesFor;
 pub const seqBytesPaged = sizes.seqBytesPaged;
+pub const seqBytesPagedFor = sizes.seqBytesPagedFor;
 pub const pooledBytes = sizes.pooledBytes;
 const Heads = @import("cuda_heads.zig").Heads;
 const round_graph = @import("cuda_round_graph.zig");
@@ -290,7 +291,7 @@ pub const Engine = struct {
     pub fn newSeq(e: *Engine, cap: usize) !Seq {
         if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
         const test_pages = try pages.pageTest();
-        return e.newSeqOn(cap, if (test_pages > 0) try pages.testPages(e.gpa, e.driver, e.stream.*, cap, test_pages) else null);
+        return e.newSeqOn(cap, if (test_pages > 0) try pages.testPages(e.gpa, e.driver, e.stream.*, e.kv, cap, test_pages) else null);
     }
 
     /// A fresh cache whose attention caches are `given` pages (owned by the cache from here), else contiguous.
@@ -299,7 +300,9 @@ pub const Engine = struct {
         errdefer if (paged) |*p| p.deinit(e.gpa);
         e.round_graph.clear();
         if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
-        _ = try seqBytesPaged(cap, if (paged) |p| p.tokens else 0, e.heads);
+        _ = try seqBytesPagedFor(e.kv, cap, if (paged) |p| p.tokens else 0, e.heads);
+        // pages hold rows in one format: the engine's
+        if (paged) |p| if (p.kv != e.kv) return error.KvFormat;
         var seq: Seq = .{
             .gen = @import("cuda_window_graph.zig").nextGen(),
             .stream = e.stream.*,
@@ -324,8 +327,8 @@ pub const Engine = struct {
         seq.logits = try e.gpa.alloc(u8, vocab * 2);
         seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
         seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
-        // --kv-cache fp8 rows are contiguous and whole-layer (one rank): cuda_lanes_load.zig refuses pages and --tp with it
-        if (e.kv == .fp8 and (seq.paged != null or !e.heads.eql(.full))) return error.KvCacheFp8Unsupported;
+        // --kv-cache fp8 rows hold the whole layer's KV heads (one rank): cuda_lanes_load.zig refuses --tp with it
+        if (e.kv == .fp8 and !e.heads.eql(.full)) return error.KvCacheFp8Unsupported;
         seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, if (e.kv == .fp8) cap * e.kv.keyRow() else sizes.kvBytes(cap, e.heads));
         seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, if (e.kv == .fp8) cap * e.kv.valueRow() else sizes.kvBytes(cap, e.heads));
         seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));

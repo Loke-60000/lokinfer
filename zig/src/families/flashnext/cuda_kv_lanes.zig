@@ -7,6 +7,7 @@ const pages = @import("cuda_pages.zig");
 const mtp = @import("cuda_mtp.zig");
 const snap = @import("cuda_snap.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const Format = @import("cuda_kv.zig").Kv;
 
 /// Rows past a request's prompt and reply its pages hold: one drafted window's.
 pub const window_rows: u32 = mtp.max_rows;
@@ -49,11 +50,12 @@ fn seqRunBytes() usize {
 /// The MTP head a drafting lane runs: its draft vocabulary and the widest prompt chunk whose streams it keeps.
 pub const Head = struct { draft_n: usize, rows: usize };
 
-/// Fixed: a lane's table and `extra` (image rows); paged: the attention caches (the head's too); a run: the states.
-pub fn layout(capacity: usize, tokens: usize, head: ?Head, extra: usize) kv.Layout {
+/// Fixed: a lane's table and `extra` (image rows); paged: the attention caches (the head's too) in format `format`; a
+/// run: the states.
+pub fn layout(format: Format, capacity: usize, tokens: usize, head: ?Head, extra: usize) kv.Layout {
     const layers = wt.attn_n + @intFromBool(head != null);
     const run = seqRunBytes() + if (head) |h| mtp.Draft.runBytes(h.draft_n, h.rows) else 0;
-    return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOf(tokens, layers) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = snap.bytes(0, head != null, .full), .run_bytes = run };
+    return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOf(format, tokens, layers) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = snap.bytesKv(0, .full, format, if (head != null) format else null), .run_bytes = run };
 }
 
 /// Where a stream's caches came from: no pool, the one stream on its own caches beside a pool, or a pool lane.
@@ -140,7 +142,7 @@ pub const Pool = struct {
         const d = p.e.driver;
         var table = try cuda.DeviceBuffer.alloc(d, mostPages(p.capacity, p.layout.page_tokens) * 4);
         errdefer table.free();
-        const paged: pages.Paged = .{ .base = p.arena.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null) };
+        const paged: pages.Paged = .{ .base = p.arena.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null), .kv = p.e.kv };
         const conv = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
         errdefer gpa.free(conv);
         const state = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
@@ -156,7 +158,7 @@ pub const Pool = struct {
         const none: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
         @memset(conv, none);
         @memset(state, none);
-        return .{ .conv = conv, .state = state, .kc = kc, .vc = vc, .ikc = ikc, .pooled = pooled, .paged = paged, .tail = none, .history = .{ p.e.eos, p.e.eos }, .fed = 0, .logits = try gpa.alloc(u8, prompt.vocabulary * 2), .cap = 0 };
+        return .{ .conv = conv, .state = state, .kc = kc, .vc = vc, .ikc = ikc, .pooled = pooled, .paged = paged, .tail = none, .history = .{ p.e.eos, p.e.eos }, .fed = 0, .logits = try gpa.alloc(u8, prompt.vocabulary * 2), .cap = 0, .kv = p.e.kv };
     }
 
     pub fn deinit(p: *Pool) void {
@@ -305,10 +307,15 @@ test "TF_FLASHNEXT_KV_PAGES: unset, empty or whitespace-only text reads as no pa
 }
 
 test "a stream's pages: its rows and a drafted window, no more than a full window's" {
-    const l = layout(40960, 256, null, 0);
-    try std.testing.expectEqual(pages.pageBytes(256), l.pageBytes());
-    const h = layout(40960, 256, .{ .draft_n = 32768, .rows = 1536 }, 0);
-    try std.testing.expectEqual(pages.pageBytesOf(256, wt.attn_n + 1), h.pageBytes());
+    const l = layout(.bf16, 40960, 256, null, 0);
+    try std.testing.expectEqual(pages.pageBytes(.bf16, 256), l.pageBytes());
+    const h = layout(.bf16, 40960, 256, .{ .draft_n = 32768, .rows = 1536 }, 0);
+    try std.testing.expectEqual(pages.pageBytesOf(.bf16, 256, wt.attn_n + 1), h.pageBytes());
+    // fp8 pages hold the same positions in 1,056 bytes of keys and values a layer where bf16 takes 2,048
+    const f = layout(.fp8, 40960, 256, .{ .draft_n = 32768, .rows = 1536 }, 0);
+    try std.testing.expectEqual(pages.pageBytesOf(.fp8, 256, wt.attn_n + 1), f.pageBytes());
+    try std.testing.expectEqual(@as(u64, (wt.attn_n + 1) * (2048 - 1056)), h.token_bytes - f.token_bytes);
+    try std.testing.expectEqual(snap.bytesKv(0, .full, .fp8, .fp8), f.snap_bytes);
     try std.testing.expect(h.run_bytes >= seqRunBytes() + mtp.Draft.runBytes(32768, 1536));
     try std.testing.expectEqual(@as(usize, 161), mostPages(40960, 256));
     try std.testing.expect(l.pages(40960 + window_rows) <= mostPages(40960, 256));

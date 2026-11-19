@@ -89,6 +89,7 @@ fn engine(d: *cuda.Driver) E {
     queue = .{ .d = d, .handle = Device.stream };
     e.stream = &queue;
     e.eos = 0;
+    e.kv = .bf16;
     return e;
 }
 

@@ -98,6 +98,7 @@ test "Flash Next completion: allocation refusals drain fills before every constr
         e.stream = &stream;
         e.eos = 1;
         e.round_graph = .{};
+        e.kv = .bf16;
         e.heads = .full;
         try t.expectError(error.OutOfDeviceMemory, e.newSeq(4));
         _ = try cuda.memory.setAllocationLimit(null);
@@ -120,6 +121,7 @@ test "Flash Next completion: failed asynchronous fill and an interrupted prefill
         e.stream = &stream;
         e.eos = 1;
         e.round_graph = .{};
+        e.kv = .bf16;
         e.heads = .full;
         try t.expectError(error.NotReady, e.newSeq(4));
         try t.expectEqual(Fake.allocations, Fake.frees);
@@ -134,6 +136,7 @@ test "Flash Next completion: failed asynchronous fill and an interrupted prefill
     e.stream = &stream;
     e.eos = 1;
     e.round_graph = .{};
+    e.kv = .bf16;
     e.heads = .full;
     var seq = try e.newSeq(4);
     // Model a queued prefill kernel writing every owned sequence buffer before request refusal.

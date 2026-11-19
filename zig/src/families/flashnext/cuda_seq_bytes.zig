@@ -47,23 +47,32 @@ pub fn seqBytes(cap: usize, h: Heads) usize {
     return linear + attnBytes(cap, h) + wt.ple_tail_n * wt.wide * 2;
 }
 
+/// attnBytes with the keys and values in format `format`: fp8 rows hold the whole layer's KV heads (one rank).
+fn attnBytesFor(format: Kv, cap: usize, h: Heads) usize {
+    if (format == .bf16) return attnBytes(cap, h);
+    return attn_n * (cap * format.kvRow() + indexBytes(cap) + pooledBytes(cap));
+}
+
 /// seqBytes with the attention caches in format `format` (--kv-cache): 1,056 bytes a position and layer for fp8 keys and
-/// values. fp8 caches hold the whole layer's KV heads (one rank, contiguous).
+/// values. fp8 caches hold the whole layer's KV heads (one rank).
 pub fn seqBytesFor(format: Kv, cap: usize, h: Heads) usize {
-    if (format == .bf16) return seqBytes(cap, h);
     const linear = linear_n * (convBytes(h) + stateBytes(h));
-    const attn = attn_n * (cap * format.kvRow() + indexBytes(cap) + pooledBytes(cap));
-    return linear + attn + wt.ple_tail_n * wt.wide * 2;
+    return linear + attnBytesFor(format, cap, h) + wt.ple_tail_n * wt.wide * 2;
 }
 
 /// Contiguous storage or the page diagnostic's rounded arena and table, with every live allocation priced.
 pub fn seqBytesPaged(cap: usize, tokens: usize, h: Heads) !usize {
+    return seqBytesPagedFor(.bf16, cap, tokens, h);
+}
+
+/// seqBytesPaged with the attention caches in format `format`: the pages' rows in it too (cuda_pages.zig).
+pub fn seqBytesPagedFor(format: Kv, cap: usize, tokens: usize, h: Heads) !usize {
     if (cap == 0 or cap > max_tokens) return error.BadFlashNextPageTest;
-    if (tokens == 0) return seqBytes(cap, h);
+    if (tokens == 0) return seqBytesFor(format, cap, h);
     // the pages hold the whole layer's KV rows (cuda_pages.zig): a rank's half heads take none
     if (!h.eql(.full)) return error.FlashNextPagesUnsupported;
-    const p = try pages.checkedLayout(cap, tokens);
-    return std.math.add(usize, seqBytes(cap, h) - attnBytes(cap, h), p.total) catch error.BadFlashNextPageTest;
+    const p = try pages.checkedLayout(format, cap, tokens);
+    return std.math.add(usize, seqBytesFor(format, cap, h) - attnBytesFor(format, cap, h), p.total) catch error.BadFlashNextPageTest;
 }
 
 test "a sequence's device bytes grow by the twelve attention layers' keys, values, indexer keys and pooled blocks" {
@@ -109,4 +118,8 @@ test "fp8 caches take 1,056 + 256 bytes a position and layer, and the pooled blo
     // 12 layers of 1,056 bytes a token against 2,048 (the MTP head's layer is counted by its draft cache)
     const d = seqBytesFor(.bf16, max_tokens, .full) - seqBytesFor(.fp8, max_tokens, .full);
     try std.testing.expectEqual(max_tokens * attn_n * (2048 - 1056), d);
+    // the page diagnostic prices its arena in the same format
+    try std.testing.expectEqual(seqBytesFor(.fp8, 4096, .full), try seqBytesPagedFor(.fp8, 4096, 0, .full));
+    try std.testing.expect(try seqBytesPagedFor(.fp8, 4096, 48, .full) < try seqBytesPagedFor(.bf16, 4096, 48, .full));
+    try std.testing.expectEqual(try seqBytesPaged(4096, 48, .full), try seqBytesPagedFor(.bf16, 4096, 48, .full));
 }

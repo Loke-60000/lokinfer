@@ -119,8 +119,6 @@ fn attnOrder(layers: usize, at: usize, h: Heads, kv: Kv) [4]Piece {
 fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
     const dr = stream.d;
     var off: u64 = 0;
-    // fp8 rows are contiguous only (cuda_prompt.zig newSeq refuses pages with them)
-    if (seq.kv == .fp8 and seq.paged != null) return error.KvCachePaged;
     const head_kv: ?Kv = if (d) |h| h.kv else null;
     const o = orderKv(at, seq.heads, seq.kv, head_kv);
     var bufs: [11][]cuda.DeviceBuffer = undefined;
@@ -140,7 +138,8 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
                 // the same bytes in the same order as a contiguous cache's, a run a page
                 const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
                 const at_layer = if (head) wt.attn_n else layer;
-                const row = pages.rowBytes(part);
+                // a page holds every layer's rows in its format (cuda_pages.zig): the head's on a pool's pages too
+                const row = pages.rowBytes(pg.kv, part);
                 if (row != p.row) return error.SnapShape;
                 const per = pages.rows(part, pg.tokens);
                 const n = p.n / row;
