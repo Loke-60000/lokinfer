@@ -35,6 +35,8 @@ pub const ple = @import("cuda_ple.zig");
 pub const ple_check = @import("cuda_ple_check.zig");
 pub const mix = @import("cuda_mix.zig");
 pub const prompt = @import("cuda_prompt.zig");
+/// The attention caches as pages (TF_FLASHNEXT_KV_PAGES): their layout in each --kv-cache format
+pub const pages = @import("cuda_pages.zig");
 /// The attention caches' formats (--kv-cache), a state's bytes in each, and a stream's at the window
 pub const kv_format = @import("cuda_kv.zig");
 pub const snap = @import("cuda_snap.zig");
