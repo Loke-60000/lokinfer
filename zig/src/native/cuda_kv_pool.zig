@@ -241,6 +241,7 @@ pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room: 
 pub fn store(comptime F: type, s: *api.prompt_cache.Store, loaded: anytype, k: Kept) !void {
     s.over = @import("cuda_prompt_pages.zig").hint(F, loaded); // a state past the budget: the setting keeping it
     s.keep_others = api.prompt_cache.others.fromEnv(); // =1: a new state evicts only its own conversation's states
+    s.partial = api.prompt_cache.fit.partialFromEnv(); // =1: a prompt past the budget keeps the furthest state that fits
     if (comptime !@hasDecl(F, "snap_slots")) return;
     if (comptime @hasDecl(F, "snap_place")) F.snap_place(loaded.target, k.host);
     s.most = if (k.host) k.most else k.snaps;

@@ -201,3 +201,36 @@ test "the warm pass after a turn keeps that turn's rewind state, though it resum
     try std.testing.expectEqual(@as(u32, 6), q.from);
     try std.testing.expectEqual(fresh(&edited), f.pass(&s, &edited, q));
 }
+
+test "TENSORFOLD_PROMPT_CACHE_PARTIAL: every mark past the budget: the furthest state the budget holds is kept, and the next turn resumes it" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .lookahead = 1, .min_prompt = 0 }, 105); // bytes 100 + at: 5 rows at most
+    defer s.deinit();
+    s.partial = true;
+    const turn = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const p = try s.begin(a, &turn, 8, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqualSlices(u32, &.{5}, p.marks);
+    try std.testing.expectEqual(@as(u64, 1), s.counts.refused);
+    try std.testing.expectEqual(fresh(&turn), f.pass(&s, &turn, p));
+    const next = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const q = try s.begin(a, &next, 10, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(u32, 5), q.from);
+    try std.testing.expectEqual(fresh(&next), f.pass(&s, &next, q));
+}
+
+test "a planned family keeps nothing when every mark passes the budget: its states sit on chunk starts only" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .lookahead = 1, .planned = true, .grid = 4, .min_prompt = 0 }, 103);
+    defer s.deinit();
+    s.partial = true;
+    const turn = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const p = try s.begin(arena.allocator(), &turn, 8, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(usize, 0), p.marks.len);
+}
