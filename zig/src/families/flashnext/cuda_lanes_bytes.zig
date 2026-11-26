@@ -9,7 +9,7 @@ const config = @import("cuda_config.zig");
 pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").deviceWeightBytes(gpa, io, dir, true) catch 0;
     const main = weights.deviceBytes(gpa, io, dir) catch return 0;
-    return main + mtp.headBytes(headFp8(gpa, io, dir) catch return 0, headShared(gpa, io, dir) catch mtp.Shared{ .width = weights.moe_w });
+    return main + mtp.headBytes(headFp8(gpa, io, dir) catch return 0, headShared(gpa, io, dir) catch mtp.Shared{ .width = weights.moe_w }, mtp.draftRows(gpa, io));
 }
 
 pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize, drafts: bool) !u64 {
@@ -22,11 +22,11 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
     if (mode == .modelopt) {
         const main = try @import("cuda_rank_memory.zig").estimate(gpa, io, dir, world, rank);
         // Dense draft projections and vocabulary rows exceed the affine head's estimate.
-        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) + (1 << 30) else @as(u64, 0);
+        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir), mtp.draftRows(gpa, io)) + (1 << 30) else @as(u64, 0);
     }
     if (world != 1) return error.UnsupportedQuantization;
     const main = try weights.deviceBytes(gpa, io, dir);
-    return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) else @as(u64, 0);
+    return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir), mtp.draftRows(gpa, io)) else @as(u64, 0);
 }
 
 /// Whether the MTP head's routed experts are block FP8: its first expert's gate weight is F8_E4M3 (absent: false).

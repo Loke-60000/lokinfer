@@ -311,7 +311,7 @@ test "Flash Next expert loader: FP8 MTP experts: headShared reads the head's row
         const shared = try lanes_bytes.headShared(ta, io, path);
         try std.testing.expectEqual(c.want, shared);
         // the estimate the reader feeds: the whole shared expert at the form and width the folder holds
-        try std.testing.expectEqual(mtp.headBytes(false, .{ .width = 0 }) + c.cost, mtp.headBytes(false, shared));
+        try std.testing.expectEqual(mtp.headBytes(false, .{ .width = 0 }, mtp.builtin_draft_rows) + c.cost, mtp.headBytes(false, shared, mtp.builtin_draft_rows));
     }
 }
 
