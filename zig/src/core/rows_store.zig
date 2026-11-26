@@ -68,7 +68,17 @@ pub const Options = struct {
     staging_bytes: u64 = 1 << 30,
     longest: u32 = 0, // the longest state the host keeps: the permit takes one whole, within the RAM store's budget
     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
+    min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
 };
+
+/// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
+fn minTokensEnv() u32 {
+    const v = platform.c.getenv("TENSORFOLD_ROWS_MIN_TOKENS") orelse return 0;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(v), " "), 10) catch {
+        std.log.warn("TENSORFOLD_ROWS_MIN_TOKENS={s} is not a token count: every kept state may be written", .{v});
+        return 0;
+    };
+}
 
 /// The store under `o`, the RAM store's disk: `o.slots` bounds what it keeps in RAM.
 pub fn attach(gpa: Allocator, store: *pc.Store, o: Options) !*Rows {
@@ -116,6 +126,7 @@ pub const Rows = struct {
     flush_clock: ?u64 = null, // a close protects states touched after this clock from older queued saves
     next_job: u64 = 0,
     waiting: ?*pc.Entry = null, // the newest save refused room; while it is next, step waits for a reap
+    min_tokens: u32 = 0, // shorter kept states are never queued: their prefill costs less than their disk writes
     failures: write.Failures = .{},
     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
 
@@ -131,6 +142,7 @@ pub const Rows = struct {
         r.stamp();
         r.sync_writes = o.sync_writes or (if (platform.c.getenv("TENSORFOLD_ROWS_SYNC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         r.staging_bytes = o.staging_bytes;
+        r.min_tokens = if (o.min_tokens > 0) o.min_tokens else minTokensEnv();
         r.next_job = @truncate(@as(u128, @intCast(write.nowNs())));
         r.verify = if (platform.c.getenv("TF_IMPRINT_VERIFY")) |v| v[0] == '1' else false;
         return r;

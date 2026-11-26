@@ -271,3 +271,26 @@ test "without --spill-gib nothing changes: an unwritten evicted state is dropped
     try std.testing.expectEqual(@as(usize, 1), r.states.items.len);
     try std.testing.expect(r.best(first, &.{}, &.{}, 0) == null);
 }
+
+test "spill: a state under TENSORFOLD_ROWS_MIN_TOKENS stays in RAM only, and one at it is written when evicted" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [128]u8 = undefined;
+    for ([_]u32{ 601, 600 }, [_]usize{ 0, 1 }) |least, written| {
+        const dir = root(&buf, "least");
+        defer rmTree(dir);
+        var f: Fake = .{ .gpa = gpa };
+        var s = pc.Store.init(gpa, f.snapshots(), rules, one(&f, 600));
+        var o = options(dir, .evicted);
+        o.min_tokens = least;
+        const r = try rows.attach(gpa, &s, o);
+        defer r.deinit();
+        defer s.deinit();
+        _ = try request(a, &s, &f, try prompt(a, 0, 1, 700), 600);
+        _ = try request(a, &s, &f, try prompt(a, 0, 2, 700), 600); // the first conversation's state leaves RAM
+        try std.testing.expectEqual(written, r.states.items.len);
+        try std.testing.expectEqual(@as(u64, written), r.counts.writes);
+    }
+}
