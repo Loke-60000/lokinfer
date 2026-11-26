@@ -227,6 +227,8 @@ pub fn Namespace(comptime Tri: type) type {
                     .tree = treeFn,
                     .probabilities = probabilitiesFn,
                     .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,
+                    .score_step = @import("cuda_score.zig").Hook(Cuda, Tri).stepCall,
+                    .score_drop = @import("cuda_score.zig").Hook(Cuda, Tri).dropCall,
                     .first_masked = firstMaskedFn,
                 };
                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);

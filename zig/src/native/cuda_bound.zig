@@ -133,6 +133,18 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
                 return x.inner.vtable.score.?(x.inner.ptr, prompt, labels, logits, mass);
             }
         }.f else null,
+        .score_step = if (v.score_step != null) struct {
+            fn f(p: *anyopaque, job: *lanes.backend.ScoreJob) anyerror!bool {
+                const x = H.bind(p);
+                return x.inner.vtable.score_step.?(x.inner.ptr, job);
+            }
+        }.f else null,
+        .score_drop = if (v.score_drop != null) struct {
+            fn f(p: *anyopaque, job: *lanes.backend.ScoreJob) void {
+                const x = H.bind(p);
+                x.inner.vtable.score_drop.?(x.inner.ptr, job);
+            }
+        }.f else null,
         .held = if (v.held != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!void {
                 const x = H.bind(p);
@@ -297,6 +309,17 @@ test "each forwarded entry calls the family's entry of the same name, once" {
                 return 0;
             }
         }.f,
+        .score_step = struct {
+            fn f(p: *anyopaque, _: *lanes.backend.ScoreJob) anyerror!bool {
+                Rec.hit(p, "score_step");
+                return true;
+            }
+        }.f,
+        .score_drop = struct {
+            fn f(p: *anyopaque, _: *lanes.backend.ScoreJob) void {
+                Rec.hit(p, "score_drop");
+            }
+        }.f,
         .held = struct {
             fn f(p: *anyopaque, _: *S, _: []u32) anyerror!void {
                 Rec.hit(p, "held");
@@ -367,6 +390,11 @@ test "each forwarded entry calls the family's entry of the same name, once" {
     var label_logits: [0]f64 = .{};
     _ = try w.score.?(p, &.{}, &.{}, &label_logits, true);
     try rec.once("score");
+    var job: lanes.backend.ScoreJob = .{ .prompt = &.{}, .labels = &.{}, .logits = &label_logits };
+    _ = try w.score_step.?(p, &job);
+    try rec.once("score_step");
+    w.score_drop.?(p, &job);
+    try rec.once("score_drop");
     try w.held.?(p, &s, &out);
     try rec.once("held");
     w.release(p, &s);

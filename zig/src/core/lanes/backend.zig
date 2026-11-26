@@ -79,6 +79,21 @@ pub const DraftRequest = struct {
 };
 
 pub const Committed = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
+
+/// A decision's label scores taken in steps between rounds (Backend.VTable.score_step), so decoding streams keep going:
+/// each step feeds at most `rows` more prompt rows (0: the rest), and the last reads one logit per label at the row
+/// after the prompt and, when `mass`, the vocabulary's logsumexp. The backend keeps its cache in `state` meanwhile.
+pub const ScoreJob = struct {
+    prompt: []const u32,
+    labels: []const u32,
+    logits: []f64,
+    mass: bool = false,
+    identity: u8 = 0, // the identity its request named, 0 the stock model
+    rows: usize = 0,
+    fed: usize = 0,
+    state: ?*anyopaque = null,
+    logsumexp: f64 = 0,
+};
 pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
 
 pub const Backend = struct {
@@ -146,6 +161,10 @@ pub const Backend = struct {
         first_row: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Row = null,
         /// One logit per label at the row after `prompt` and, when `mass`, the vocabulary's logsumexp (decisions).
         score: ?*const fn (ptr: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) anyerror!f64 = null,
+        /// `score` one step at a time (ScoreJob): true once the labels are read; an error leaves no state behind.
+        score_step: ?*const fn (ptr: *anyopaque, job: *ScoreJob) anyerror!bool = null,
+        /// Frees an unfinished ScoreJob's state (a stop between its steps).
+        score_drop: ?*const fn (ptr: *anyopaque, job: *ScoreJob) void = null,
         /// Each branch's label logits at trunk ++ branch's last row (Engine.decide); Refused names its `problem`.
         decide: ?*const fn (ptr: *anyopaque, trunk: []const u32, branches: []const []const u32, counts: []const usize, labels: []const u32, logits: []f64, problem: *[]const u8) anyerror!void = null,
         /// `first` with the first token drawn among `mask`'s allowed tokens (structured output).

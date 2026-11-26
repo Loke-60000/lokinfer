@@ -396,6 +396,8 @@ pub const Engine = struct {
         keepalive: ?*const fn (ctx: *anyopaque) ?keepalive.Target = null,
         /// One logit per label at the row after `prompt`, and the vocabulary logsumexp when `mass` (else 0).
         score: ?*const fn (ctx: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{Failed}!f64 = null,
+        /// `score` read through identity `identity` (TENSORFOLD_IDENTITIES' 1..n, 0 the stock model); null: stock only.
+        score_as: ?*const fn (ctx: *anyopaque, identity: u8, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{Failed}!f64 = null,
         /// Each branch's label logits at its last row after the decision's shared trunk.
         decide: ?*const fn (ctx: *anyopaque, d: *Decision) error{ Failed, Refused }!void = null,
         /// Queue `request` for the family's learner; it stays valid until `done`. Null: this engine does not learn.
@@ -480,6 +482,13 @@ pub const Engine = struct {
     pub fn score(e: Engine, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{ Failed, Unsupported }!f64 {
         const f = e.vtable.score orelse return error.Unsupported;
         return f(e.ctx, prompt, labels, logits, mass);
+    }
+
+    /// The decision hook through an identity: the stock hook for identity 0, Unsupported where the engine reads no other.
+    pub fn scoreAs(e: Engine, identity: u8, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{ Failed, Unsupported }!f64 {
+        if (e.vtable.score_as) |f| return f(e.ctx, identity, prompt, labels, logits, mass);
+        if (identity != 0) return error.Unsupported;
+        return e.score(prompt, labels, logits, mass);
     }
 
     pub fn decide(e: Engine, d: *Decision) error{ Failed, Refused, Unsupported }!void {
