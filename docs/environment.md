@@ -27,6 +27,10 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_QMMF_HALF_BELOW` | Whole native-size nonnegative block count; zero disables half tiles; default 96 |
 | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
 | `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+| `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
+| `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
+| `TENSORFOLD_DECISION_SHARE` | The share of the engine's time decision steps take while other streams decode; (0, 1], default 0.1 |
+| `TENSORFOLD_DECISION_MAX_TOKENS` | The longest decision prompt, in tokens; a whole number, default 16,384 |
 | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
 | `TF_ROCE_GID_INDEX` | Whole index 0 through 2147483647; unset searches for a RoCE v2 IPv4 GID |
 | `TF_GEMMA4_CHUNK_SOLO` | Gemma 4 on CUDA: a multiple of 512 from 512 through 4096; unset, empty or 512 is off. Checked when the model loads, with the family's own message |

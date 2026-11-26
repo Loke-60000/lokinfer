@@ -192,6 +192,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .images = rendered.images,
         .cache_key = rendered.cache_key,
     };
+    if (@import("server.zig").decisionOf(srv.config, f) != null) return cx.refuse("this model answers decisions only; use POST /v1/decisions or POST /v1/systemone");
     try request.named(a, @import("server.zig").identityOf(srv.config, f));
     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
     server_mod.nameStructure(input.format, &request);

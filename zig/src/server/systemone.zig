@@ -92,14 +92,17 @@ pub fn reply(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
         if (seen.urls.len == 0 and window > 0 and trunk.len + b.len > window) return cx.fail(.context_length, "a decision sequence exceeds the {d}-token context", .{window});
         read += b.len;
     }
-    const scores = try scoreAll(srv, cx, .{ .trunk = trunk, .at = head.len, .pictures = seen.urls }, branches, groups, &read);
+    const identity = @import("server.zig").decisionIdentity(srv.config, body);
+    const scores = try scoreAll(srv, cx, .{ .trunk = trunk, .at = head.len, .pictures = seen.urls }, branches, groups, &read, identity);
     const answers = try json.newObject(cx.a);
     for (questions, scores) |q, s| try answers.put(cx.a, q.id, try answer(cx.a, q, s));
     const usage = try json.newObject(cx.a);
     try usage.put(cx.a, "input_tokens", try json.intValue(cx.a, read));
     try usage.put(cx.a, "output_tokens", .{ .int = "0" });
     const out = try json.newObject(cx.a);
-    try out.put(cx.a, "model", .{ .string = srv.config.served_name });
+    // the served name, as llama-server answers; a decision id is a model of its own and answers as itself
+    const asked = if (@import("server.zig").decisionOf(srv.config, body) != null) body.get("model").? else Value{ .string = srv.config.served_name };
+    try out.put(cx.a, "model", asked);
     try out.put(cx.a, "answers", .{ .object = answers });
     try out.put(cx.a, "usage", .{ .object = usage });
     return .{ .object = out };
@@ -374,7 +377,7 @@ fn questionText(a: Allocator, w: *std.Io.Writer, q: Question, codes: []const Cod
 }
 
 /// Each question's option scores (its best form's logit): one packed pass when the engine decides, else a pass each.
-fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []const u32, groups: []const []const []const u32, read: *usize) errors.Refused![]const []const f64 {
+fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []const u32, groups: []const []const []const u32, read: *usize, identity: u8) errors.Refused![]const []const f64 {
     var labels: std.ArrayList(u32) = .empty;
     const counts = try cx.a.alloc(usize, groups.len);
     for (groups, counts) |g, *n| {
@@ -386,7 +389,7 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
     }
     const logits = try cx.a.alloc(f64, labels.items.len);
     @memset(logits, 0);
-    if (srv.engine.vtable.decide != null) {
+    if (srv.engine.vtable.decide != null and identity == 0) { // the packed hook reads the stock model only
         var d = trunk;
         d.arena = cx.a;
         d.branches = branches;
@@ -403,7 +406,7 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
         for (branches, counts) |b, n| {
             const prompt = try std.mem.concat(cx.a, u32, &.{ trunk.trunk, b });
             // a softmax over the options alone: the vocabulary's mass is not read
-            _ = srv.engine.score(prompt, labels.items[at..][0..n], logits[at..][0..n], false) catch |e| switch (e) {
+            _ = srv.engine.scoreAs(identity, prompt, labels.items[at..][0..n], logits[at..][0..n], false) catch |e| switch (e) {
                 error.Unsupported => return cx.refuse("decision scoring is not supported by this engine"),
                 error.Failed => return cx.fail(.server, "decision scoring failed", .{}),
             };
