@@ -105,3 +105,35 @@ test "queued cache: begin reserves the warm lookahead endpoint after releasing i
     try std.testing.expectEqualSlices(u32, &.{19}, plan.marks);
     try std.testing.expectEqual(@as(u64, 0), s.held);
 }
+
+test "queued cache: TENSORFOLD_PROMPT_CACHE_PARTIAL's state takes the endpoint's room when the endpoint passes the budget" {
+    var f: Fake = .{ .gpa = a };
+    var s = pc.Store.init(a, f.snapshots(), .{ .min_prompt = 0 }, 110); // bytes 100 + at: 10 rows at most
+    defer s.deinit();
+    s.partial = true;
+    const other = [_]u32{ 9, 9, 9, 9, 9, 9 };
+    _ = f.pass(&s, &other, .{});
+    try std.testing.expect(s.keep(&other, 6, null, &.{}, &.{})); // another conversation's 106 bytes
+    s.reservation_guard = .{ .ctx = &f, .needed = idle };
+    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    const l = try s.lookup(a, &words, 18, &.{}, &.{}, &.{});
+    defer a.free(l.marks);
+    try std.testing.expectEqualSlices(u32, &.{10}, l.marks); // the endpoint at 18 needs 118
+    _ = f.pass(&s, &words, .{ .marks = l.marks });
+    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
+    try std.testing.expectEqual(@as(u32, 10), s.entries.items[0].at);
+}
+
+test "queued cache: TENSORFOLD_PROMPT_CACHE_PARTIAL's state fits beside the pass's other marks, which it cannot evict" {
+    var f: Fake = .{ .gpa = a };
+    var s = pc.Store.init(a, f.snapshots(), .{ .min_prompt = 0 }, 220); // bytes 100 + at
+    defer s.deinit();
+    s.partial = true;
+    const fitted = try pc.fit.fitting(&s, a, try a.dupe(u32, &.{ 3, 125 }), 0); // 103 fits, 225 passes the budget
+    defer a.free(fitted);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 17 }, fitted); // 103 + 117 = 220
+    s.partial = false;
+    const plain = try pc.fit.fitting(&s, a, try a.dupe(u32, &.{ 3, 125 }), 0);
+    defer a.free(plain);
+    try std.testing.expectEqualSlices(u32, &.{3}, plain);
+}

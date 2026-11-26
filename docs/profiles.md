@@ -53,7 +53,7 @@ Coverage includes:
 - Every CUDA family whose host prompt cache the CUDA host builds (Nemotron, Nemotron Omni, GLM, MiniMax M3, Qwen3.5
   dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ripple,
   Inkling 2 Mini):
-  `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, exact `1` only.
+  `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` and `TENSORFOLD_PROMPT_CACHE_PARTIAL`, exact `1` only.
 - Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`.
 - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
   every stream's caches are contiguous and made at open.
@@ -77,6 +77,12 @@ this registry is unchanged. The two GLM host-memory switches carry
 [#1795](https://github.com/ashhart/TensorFold/pull/1795)'s identical tokens at TP=2 on two GB10s, and
 `TF_GLM_PROMPT_TAIL` carries [#2226](https://github.com/ashhart/TensorFold/pull/2226)'s. `TF_GLM_KV_HOST_GIB` stays
 outside the registry: it sizes those pages rather than choosing a policy, and its reader keeps its own default.
+
+`TENSORFOLD_PROMPT_CACHE_PARTIAL=1` changes which prompt states are kept, never a token. When every state a pass
+would keep passes the whole cache budget, it keeps one at the furthest row past the resume point that the budget
+holds (on a 256-token block edge when one is past it), so the next turn prefills only what lies past that row
+instead of the whole prompt. That state may evict every other kept state. Families whose states sit on planned
+chunk starts keep nothing, as before. Off: a state past the budget is refused and nothing is evicted.
 
 `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS=1` ([#2346](https://github.com/ashhart/TensorFold/issues/2346)) changes which
 prompt states are kept, never a token. A new state may then evict only its own conversation's states: kept states
