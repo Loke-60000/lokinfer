@@ -40,6 +40,7 @@ pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
         e.image_noted = true;
         return;
     }
+    if (e.at < r.min_tokens) return;
     sync.queued(r, e, starts);
     if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
 }
