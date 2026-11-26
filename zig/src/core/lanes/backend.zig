@@ -84,6 +84,13 @@ pub const ScoreJob = struct {
     fed: usize = 0,
     state: ?*anyopaque = null,
     logsumexp: f64 = 0,
+    /// A packed decision (Engine.decide): `prompt` is the questions' shared trunk, fed once, and branch i a question's own
+    /// tokens after it, read from the trunk's state; `counts[i]` of `labels` and `logits` are branch i's, and
+    /// `branch_lse[i]` its logsumexp when given. Each branch counts its rows against `rows`.
+    branches: []const []const u32 = &.{},
+    counts: []const usize = &.{},
+    branch_lse: []f64 = &.{},
+    branch: usize = 0, // the next branch to answer
 };
 pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
 

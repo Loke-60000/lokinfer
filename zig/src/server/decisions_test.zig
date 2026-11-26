@@ -66,6 +66,8 @@ const Backend = struct {
     prompt_len: usize = 0,
     label_len: usize = 0,
     identity: ?u8 = null, // the identity the last scoreAs read
+    trunk_len: usize = 0, // the last packed decision's trunk
+    decides: usize = 0,
 
     fn engine(b: *Backend) api.Engine {
         return .{ .ctx = b, .vtable = if (b.hooked) &hooked_vt else &bare_vt };
@@ -303,4 +305,45 @@ test "TENSORFOLD_DECISION_IDS: a decision id scores through its base's identity,
     const server_mod = @import("server.zig");
     try std.testing.expectEqual(@as(?u8, 1), server_mod.decisionOf(config, (try json.parse(a, "{\"model\":\"m-skuld-decision\"}")).ok));
     try std.testing.expectEqual(@as(?u8, null), server_mod.decisionOf(config, (try json.parse(a, "{\"model\":\"m-skuld\"}")).ok));
+}
+
+fn decide(ctx: *anyopaque, d: *api.Decision) error{ Failed, Refused }!void {
+    const b: *Backend = @ptrCast(@alignCast(ctx));
+    b.decides += 1;
+    b.trunk_len = d.trunk.len;
+    b.identity = d.identity;
+    var at: usize = 0;
+    for (d.counts, 0..) |n, i| { // question 0 prefers its first label, question 1 its second
+        for (d.logits[at..][0..n], 0..) |*v, j| v.* = if (j == i) 3 else 0;
+        if (d.logsumexp.len > 0) d.logsumexp[i] = 4;
+        at += n;
+    }
+}
+
+const packed_vt: api.Engine.VTable = .{ .info = Backend.info, .submit = Backend.submit, .cancel = Backend.cancel, .status = Backend.status, .memory = Backend.memory, .score = Backend.score, .score_as = scoreAs, .decide = decide };
+
+test "a packed engine reads the questions' shared prompt start once: one decision, each question after the trunk" {
+    var text: ByteText = .{};
+    var backend: Backend = .{ .hooked = true };
+    const srv = try Server.init(std.testing.allocator, std.testing.io, .{ .ctx = &backend, .vtable = &packed_vt }, text.text(), .{
+        .served_name = "m",
+        .model_ids = &.{ "m", "m-skuld" },
+        .identities = &.{"m-skuld"},
+        .enable_thinking = false,
+        .use_drafts = false,
+    }, null);
+    defer srv.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "{\"input\":\"the same input\",\"model\":\"m-skuld\",\"questions\":[{\"id\":\"q0\",\"type\":\"choice\",\"question\":\"pick one\",\"options\":[{\"name\":\"red\"},{\"name\":\"blue\"}]},{\"id\":\"q1\",\"type\":\"choice\",\"question\":\"pick two\",\"options\":[{\"name\":\"red\"},{\"name\":\"blue\"}]}]}";
+    var cx: errors.Cx = .{ .a = a };
+    const payload = try decisions.reply(srv, &cx, (try json.parse(a, body)).ok);
+    try std.testing.expectEqual(@as(usize, 1), backend.decides);
+    try std.testing.expectEqual(@as(usize, 0), backend.calls); // no question scored alone
+    try std.testing.expectEqual(@as(?u8, 1), backend.identity);
+    // this fixture renders every prompt as "prompt", so all of it is shared but the last token each question keeps
+    try std.testing.expectEqual(@as(usize, "prompt".len - 1), backend.trunk_len);
+    try std.testing.expectEqualStrings("red", payload.get("answers").?.get("q0").?.get("choice").?.string);
+    try std.testing.expectEqualStrings("blue", payload.get("answers").?.get("q1").?.get("choice").?.string);
 }

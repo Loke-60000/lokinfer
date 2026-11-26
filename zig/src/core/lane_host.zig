@@ -157,7 +157,8 @@ pub const LaneHost = struct {
     pub fn engine(h: *LaneHost) Engine {
         // decisions' label scores only when the backend gives them, so the route refuses as before otherwise
         const vt = h.core.backend.vtable;
-        return .{ .ctx = h, .vtable = if (vt.score != null and vt.decide != null) &decided_vtable else if (vt.score != null) &scored_vtable else &plain_vtable };
+        // a backend scoring in steps answers packed decisions through them (lane_host_score.zig)
+        return .{ .ctx = h, .vtable = if (vt.score != null and (vt.decide != null or vt.score_step != null)) &decided_vtable else if (vt.score != null) &scored_vtable else &plain_vtable };
     }
 
     const plain_vtable: Engine.VTable = .{

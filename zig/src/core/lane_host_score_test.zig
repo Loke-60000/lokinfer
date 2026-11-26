@@ -234,6 +234,16 @@ const Stepper = struct {
         job.fed += if (job.rows == 0) left else @min(left, job.rows);
         job.state = @ptrFromInt(0x10); // a cache held between steps
         if (job.fed < job.prompt.len) return false;
+        if (job.branches.len > 0) { // packed: branch i's labels score trunk + branch length + j + 100 x identity
+            var at: usize = 0;
+            for (job.branches, job.counts, 0..) |b, n, i| {
+                for (job.logits[at..][0..n], 0..) |*v, j| v.* = @floatFromInt(job.prompt.len + b.len + j + 100 * @as(usize, job.identity));
+                if (job.branch_lse.len > 0) job.branch_lse[i] = 7.5 + @as(f64, @floatFromInt(i));
+                at += n;
+            }
+            job.state = null;
+            return true;
+        }
         job.state = null;
         for (job.logits, 0..) |*v, i| v.* = @floatFromInt(job.prompt.len + i + 100 * @as(usize, job.identity));
         job.logsumexp = if (job.mass) 7.5 else 0;
@@ -365,4 +375,29 @@ test "score steps beside decoding streams take TENSORFOLD_DECISION_SHARE of the 
     try std.testing.expectEqual(@as(i96, 100), scoring.owed(100, 0.5));
     try std.testing.expectEqual(@as(i96, 0), scoring.owed(100, 1)); // no share: steps every round
     try std.testing.expectEqual(@as(i96, 0), scoring.owed(0, 0.1));
+}
+
+test "a packed decision runs through the steps of a backend that has no decide of its own, per branch and identity" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vt: lanes.backend.Backend.VTable = undefined;
+    var clock: lanes.fake.FixedClock = .{};
+    var core: lanes.Engine = undefined;
+    var host = stepperHost(gpa, &cfg, &target, &vt, &clock, &core);
+    defer core.deinit();
+    vt.score = Scorer.score; // the engine offers decisions only beside a score
+    try host.start();
+    defer host.stop();
+    const engine = host.engine();
+    try std.testing.expect(engine.vtable.decide != null);
+    var logits: [3]f64 = undefined;
+    var lse: [2]f64 = undefined;
+    var d: api.Decision = .{ .trunk = &.{ 1, 2, 3, 4 }, .branches = &.{ &.{ 5, 6 }, &.{7} }, .counts = &.{ 2, 1 }, .labels = &.{ 8, 9, 10 }, .logits = &logits, .identity = 1, .logsumexp = &lse };
+    try engine.decide(&d);
+    try std.testing.expectEqualSlices(f64, &.{ 106, 107, 105 }, &logits);
+    try std.testing.expectEqualSlices(f64, &.{ 7.5, 8.5 }, &lse);
+    try std.testing.expectEqual(@as(usize, 7), d.read);
 }

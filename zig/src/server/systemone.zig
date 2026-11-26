@@ -389,8 +389,9 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
     }
     const logits = try cx.a.alloc(f64, labels.items.len);
     @memset(logits, 0);
-    if (srv.engine.vtable.decide != null and identity == 0) { // the packed hook reads the stock model only
+    if (srv.engine.vtable.decide != null) {
         var d = trunk;
+        d.identity = identity;
         d.arena = cx.a;
         d.branches = branches;
         d.counts = counts;
