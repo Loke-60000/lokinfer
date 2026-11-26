@@ -65,6 +65,7 @@ const Backend = struct {
     calls: usize = 0,
     prompt_len: usize = 0,
     label_len: usize = 0,
+    identity: ?u8 = null, // the identity the last scoreAs read
 
     fn engine(b: *Backend) api.Engine {
         return .{ .ctx = b, .vtable = if (b.hooked) &hooked_vt else &bare_vt };
@@ -97,6 +98,12 @@ const Backend = struct {
         return 4;
     }
 };
+
+fn scoreAs(ctx: *anyopaque, identity: u8, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{Failed}!f64 {
+    const b: *Backend = @ptrCast(@alignCast(ctx));
+    b.identity = identity;
+    return Backend.score(ctx, prompt, labels, logits, mass);
+}
 
 const bare_vt: api.Engine.VTable = .{ .info = Backend.info, .submit = Backend.submit, .cancel = Backend.cancel, .status = Backend.status, .memory = Backend.memory };
 const hooked_vt: api.Engine.VTable = .{ .info = Backend.info, .submit = Backend.submit, .cancel = Backend.cancel, .status = Backend.status, .memory = Backend.memory, .score = Backend.score };
@@ -264,4 +271,36 @@ test "capability audit: decision context errors retain their OpenAI code through
     try std.testing.expect(err.get("param").? == .null);
     try std.testing.expectEqualStrings("question 'q': the prompt has 6 tokens, which does not fit the context length of 4 tokens", err.get("message").?.string);
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
+}
+
+const as_vt: api.Engine.VTable = .{ .info = Backend.info, .submit = Backend.submit, .cancel = Backend.cancel, .status = Backend.status, .memory = Backend.memory, .score = Backend.score, .score_as = scoreAs };
+
+test "TENSORFOLD_DECISION_IDS: a decision id scores through its base's identity, and only decision routes take it" {
+    var text: ByteText = .{};
+    var backend: Backend = .{ .hooked = true };
+    const config: @import("server.zig").Config = .{
+        .served_name = "m",
+        .model_ids = &.{ "m", "m-skuld", "m-decision", "m-skuld-decision" },
+        .identities = &.{"m-skuld"},
+        .decision_ids = &.{ "m-decision", "m-skuld-decision" },
+        .decision_identities = &.{ 0, 1 },
+        .enable_thinking = false,
+        .use_drafts = false,
+    };
+    const srv = try Server.init(std.testing.allocator, std.testing.io, .{ .ctx = &backend, .vtable = &as_vt }, text.text(), config, null);
+    defer srv.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "m-skuld-decision", "m-decision", "m-skuld", "m" }, [_]u8{ 1, 0, 1, 0 }) |model, want| {
+        const body = try std.fmt.allocPrint(a, "{{\"input\":\"x\",\"model\":\"{s}\",\"questions\":[{{\"id\":\"q\",\"type\":\"choice\",\"question\":\"pick\",\"options\":[{{\"name\":\"red\"}},{{\"name\":\"blue\"}}]}}]}}", .{model});
+        var cx: errors.Cx = .{ .a = a };
+        backend.identity = null;
+        const payload = try decisions.reply(srv, &cx, (try json.parse(a, body)).ok);
+        try std.testing.expectEqualStrings(model, payload.get("model").?.string);
+        try std.testing.expectEqual(@as(?u8, want), backend.identity);
+    }
+    const server_mod = @import("server.zig");
+    try std.testing.expectEqual(@as(?u8, 1), server_mod.decisionOf(config, (try json.parse(a, "{\"model\":\"m-skuld-decision\"}")).ok));
+    try std.testing.expectEqual(@as(?u8, null), server_mod.decisionOf(config, (try json.parse(a, "{\"model\":\"m-skuld\"}")).ok));
 }

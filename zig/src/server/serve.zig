@@ -188,7 +188,44 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         };
         identity_ids[i] = ident.id;
     }
+    const plain_ids = ids.items.len; // the served name and the aliases: the stock model
     ids.appendSlice(a, identity_ids[0..listed.len]) catch return 1;
+    // TENSORFOLD_DECISION_IDS: `id=base` entries, base the served name, an alias or an identity; each id a model of its
+    // own that answers /v1/decisions and /v1/systemone through its base's identity, and no text route
+    var decision_ids: std.ArrayList([]const u8) = .empty;
+    var decision_identities: std.ArrayList(u8) = .empty;
+    if (env(s, "TENSORFOLD_DECISION_IDS")) |spec| {
+        var it = std.mem.tokenizeAny(u8, spec, ",\n");
+        while (it.next()) |raw| {
+            const entry = std.mem.trim(u8, raw, " \t\r");
+            if (entry.len == 0) continue;
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse {
+                std.debug.print("tensorfold: TENSORFOLD_DECISION_IDS: '{s}' is not id=base (base: --name, an --alias or an identity)\n", .{entry});
+                return 1;
+            };
+            const id = std.mem.trim(u8, entry[0..eq], " \t");
+            const base = std.mem.trim(u8, entry[eq + 1 ..], " \t");
+            if (id.len == 0 or base.len == 0) {
+                std.debug.print("tensorfold: TENSORFOLD_DECISION_IDS: '{s}' is not id=base (base: --name, an --alias or an identity)\n", .{entry});
+                return 1;
+            }
+            for (ids.items) |seen| if (std.mem.eql(u8, seen, id)) {
+                std.debug.print("tensorfold: TENSORFOLD_DECISION_IDS: {s} is already a model id; give it an id of its own\n", .{id});
+                return 1;
+            };
+            const identity: u8 = for (identity_ids[0..listed.len], 1..) |known, i| {
+                if (std.mem.eql(u8, known, base)) break @intCast(i);
+            } else for (ids.items[0..plain_ids]) |known| {
+                if (std.mem.eql(u8, known, base)) break 0;
+            } else {
+                std.debug.print("tensorfold: TENSORFOLD_DECISION_IDS: {s}'s base {s} is not --name, an --alias or an identity\n", .{ id, base });
+                return 1;
+            };
+            ids.append(a, id) catch return 1;
+            decision_ids.append(a, id) catch return 1;
+            decision_identities.append(a, identity) catch return 1;
+        }
+    }
     var bad_id: []const u8 = "";
     const backgrounds = namedBackgrounds(a, args.name_priority, ids.items, &bad_id) catch |err| switch (err) {
         error.OutOfMemory => return 1,
@@ -258,6 +295,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .journal = journal,
         .phase_metrics = if (env(s, "TENSORFOLD_PHASE_METRICS")) |v| std.mem.eql(u8, v, "1") else false,
         .identities = identity_ids[0..listed.len],
+        .decision_ids = decision_ids.items,
+        .decision_identities = decision_identities.items,
         .spark_stats = spark_stats,
         .dashboard = args.dashboard,
         .compact_at = if (args.compact_auto) .{ .auto = {} } else if (args.compact_fraction) |f| .{ .fraction = f } else null,

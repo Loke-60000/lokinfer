@@ -72,7 +72,7 @@ pub fn reply(srv: *Server, cx: *Cx, raw: Value) errors.Refused!Value {
         };
         try prepared.append(cx.a, item);
     }
-    return build(cx, body, prepared.items, try scoreAll(srv, cx, prepared.items));
+    return build(cx, body, prepared.items, try scoreAll(srv, cx, prepared.items, @import("server.zig").decisionIdentity(srv.config, body)));
 }
 
 fn validate(cx: *Cx, body: Value) errors.Refused!void {
@@ -356,12 +356,12 @@ fn labelRefuse(cx: *Cx, label: []const u8) errors.Refused {
     return cx.fail(.request, "the answer label {s} is not one distinct token after the chat prompt for this tokenizer, so this model is not supported", .{pyrepr.repr(cx.a, .{ .string = label }) catch label});
 }
 
-fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared) errors.Refused![]Scored {
+fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared, identity: u8) errors.Refused![]Scored {
     const scored = try cx.a.alloc(Scored, prepared.len);
     for (prepared, scored) |item, *row| {
         const logits = try cx.a.alloc(f64, item.label_ids.len);
         @memset(logits, 0);
-        const logsumexp = srv.engine.score(item.prompt_ids, item.label_ids, logits, true) catch |e| switch (e) {
+        const logsumexp = srv.engine.scoreAs(identity, item.prompt_ids, item.label_ids, logits, true) catch |e| switch (e) {
             error.Unsupported => return cx.refuse("decision scoring is not supported by this engine yet"),
             error.Failed => return cx.fail(.server, "decision scoring failed", .{}),
         };

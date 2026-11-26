@@ -61,6 +61,10 @@ pub const Config = struct {
     phase_metrics: bool = false,
     /// TENSORFOLD_IDENTITIES' model ids in order (each in model_ids): a request naming the i-th gets identity i + 1.
     identities: []const []const u8 = &.{},
+    /// TENSORFOLD_DECISION_IDS' model ids (each in model_ids): /v1/decisions and /v1/systemone only, through the identity
+    /// at the same index of `decision_identities` (0 the stock model); a text route refuses them.
+    decision_ids: []const []const u8 = &.{},
+    decision_identities: []const u8 = &.{},
     /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
     spark_stats: bool = false,
     /// Null keeps every reply identical to a server that has no compaction.
