@@ -105,6 +105,26 @@ pub fn draftIds(gpa: std.mem.Allocator) ![]u32 {
     return proposal.legacy.ids(gpa, @import("proposal_table.zig").text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
 }
 
+/// TF_FLASHNEXT_DRAFT_VOCAB picks the ids the draft head can propose. Unset or empty: the built-in list, which covers
+/// English and code but leaves out a fifth of French tokens and most of Japanese. `all`: every id, at about three
+/// times the draft head's bytes a draft. A path: a file of ids in the built-in list's format. Drafts are only
+/// proposals the model checks, so replies are the same whichever list drafts them; only the drafts kept change.
+pub fn draftIdsFrom(gpa: std.mem.Allocator, io: std.Io, setting: ?[]const u8) ![]u32 {
+    const v = setting orelse return draftIds(gpa);
+    if (v.len == 0) return draftIds(gpa);
+    if (std.mem.eql(u8, v, "all")) {
+        const out = try gpa.alloc(u32, vocab);
+        for (out, 0..) |*id, i| id.* = @intCast(i);
+        return out;
+    }
+    const text = std.Io.Dir.cwd().readFileAlloc(io, v, gpa, .limited(1 << 26)) catch |e| {
+        std.log.warn("TF_FLASHNEXT_DRAFT_VOCAB={s}: {s}", .{ v, @errorName(e) });
+        return e;
+    };
+    defer gpa.free(text);
+    return proposal.legacy.ids(gpa, text, .{ .vocab = vocab, .delimiters = " \t\r\n," });
+}
+
 // ---- sampling ------------------------------------------------------------------------------------------------------
 
 pub fn promote(bits: u16) f32 {
@@ -246,8 +266,10 @@ pub const Head = struct {
         }
         store.dropStaging(); // the head's experts are on the device
         errdefer h.layer.free(gpa);
-        const ids = try draftIds(gpa);
+        const setting: ?[]const u8 = if (std.c.getenv("TF_FLASHNEXT_DRAFT_VOCAB")) |v| std.mem.span(v) else null;
+        const ids = try draftIdsFrom(gpa, io, setting);
         defer gpa.free(ids);
+        std.log.info("flashnext: the draft head proposes {d} of {d} token ids ({s})", .{ ids.len, vocab, if (setting) |v| (if (v.len > 0) v else "built-in") else "built-in" });
         const head_load = @import("cuda_mtp_load.zig");
         const role = try head_load.mode();
         const dtype = (try store.tensor("language_model.lm_head.weight")).dtype;
@@ -319,14 +341,28 @@ pub const Head = struct {
     }
 };
 
-/// Device bytes the head's weights take beyond the main model's; `fp8`: block-FP8 routed experts (headFp8).
-pub fn headBytes(fp8: bool) usize {
+/// The built-in draft vocabulary's size, as headBytes has always counted it.
+pub const builtin_draft_rows: usize = 79_591;
+
+/// How many ids TF_FLASHNEXT_DRAFT_VOCAB gives the draft head (the built-in count when it cannot be read: the load
+/// that follows refuses that setting by name).
+pub fn draftRows(gpa: std.mem.Allocator, io: std.Io) usize {
+    const setting: ?[]const u8 = if (std.c.getenv("TF_FLASHNEXT_DRAFT_VOCAB")) |v| std.mem.span(v) else null;
+    if (setting == null or setting.?.len == 0) return builtin_draft_rows;
+    const ids = draftIdsFrom(gpa, io, setting) catch return builtin_draft_rows;
+    defer gpa.free(ids);
+    return ids.len;
+}
+
+/// Device bytes the head's weights take beyond the main model's; `fp8`: block-FP8 routed experts (headFp8); `draft_rows`:
+/// the draft vocabulary's ids (draftRows).
+pub fn headBytes(fp8: bool, draft_rows: usize) usize {
     const weights = 3 * wt.moe_w * dims;
     const nvfp4 = weights / 2 * 5 / 4;
     const routed = if (fp8) weights + 3 * (wt.moe_w / 128) * (dims / 128) * 4 else nvfp4;
     const experts = wt.experts_n * routed + nvfp4;
     const attn = (wt.proj_n + dims) * dims / 2 * 5 / 4;
-    const draft = 79_591 * dims / 2 * 5 / 4;
+    const draft = draft_rows * dims / 2 * 5 / 4;
     return experts + attn + draft + 2 * dims * dims / 2 * 5 / 4;
 }
 
@@ -340,9 +376,10 @@ pub const check = @import("cuda_mtp_check.zig").check;
 
 test "the head's bytes: NVFP4 experts as before, FP8 routed experts a byte a weight and their f32 block scales" {
     const before = (wt.experts_n + 1) * 3 * wt.moe_w * dims / 2 * 5 / 4 + (wt.proj_n + dims) * dims / 2 * 5 / 4 + 79_591 * dims / 2 * 5 / 4 + 2 * dims * dims / 2 * 5 / 4;
-    try std.testing.expectEqual(before, headBytes(false));
+    try std.testing.expectEqual(before, headBytes(false, builtin_draft_rows));
+    try std.testing.expectEqual((248_320 - builtin_draft_rows) * dims / 2 * 5 / 4, headBytes(false, 248_320) - headBytes(false, builtin_draft_rows));
     // an expert's three projections: 640 x 2560 bytes and 5 x 20 scales each, against 5/8 of a byte a weight
-    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true) - headBytes(false));
+    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true, builtin_draft_rows) - headBytes(false, builtin_draft_rows));
 }
 
 test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
@@ -350,6 +387,29 @@ test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
     defer std.testing.allocator.free(ids);
     try std.testing.expectEqual(@as(usize, 79_591), ids.len);
     for (ids[1..], ids[0 .. ids.len - 1]) |b, a| try std.testing.expect(b > a);
+}
+
+test "TF_FLASHNEXT_DRAFT_VOCAB: unset or empty is the built-in list, all is every id, a path is that file's ids" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]?[]const u8{ null, "" }) |setting| {
+        const ids = try draftIdsFrom(gpa, io, setting);
+        defer gpa.free(ids);
+        try std.testing.expectEqual(builtin_draft_rows, ids.len);
+    }
+    const all = try draftIdsFrom(gpa, io, "all");
+    defer gpa.free(all);
+    try std.testing.expectEqual(@as(usize, vocab), all.len);
+    try std.testing.expectEqual(@as(u32, vocab - 1), all[all.len - 1]);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ids.txt", .data = "7\n3,5 3\n" });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/ids.txt", .{tmp.sub_path});
+    defer gpa.free(path);
+    const listed = try draftIdsFrom(gpa, io, path);
+    defer gpa.free(listed);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 7 }, listed); // sorted, each id once
+    try std.testing.expectError(error.FileNotFound, draftIdsFrom(gpa, io, ".zig-cache/tmp/no-such-draft-vocab.txt"));
 }
 
 test "a keyed draw over the top-k columns is the draw over every column" {

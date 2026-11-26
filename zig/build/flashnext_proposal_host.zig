@@ -14,6 +14,9 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, la
     const nonfinite = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"Flash Next nonfinite:"} }));
     b.step("test-flashnext-nonfinite-host", "Actual single, shared and main-model score selection without a GPU").dependOn(&nonfinite.step);
     b.top_level_steps.get("test-cuda-host").?.step.dependOn(&nonfinite.step);
+    const draft_vocab = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "TF_FLASHNEXT_DRAFT_VOCAB", "the draft vocabulary is", "the head's bytes" } }));
+    b.step("test-flashnext-draft-vocab-host", "The draft head's ids from TF_FLASHNEXT_DRAFT_VOCAB and their device bytes").dependOn(&draft_vocab.step);
+    b.top_level_steps.get("test-cuda-host").?.step.dependOn(&draft_vocab.step);
     const pack = b.createModule(.{ .root_source_file = b.path("zig/flashnext_proposal_pack_host.zig"), .target = b.graph.host, .link_libc = true });
     b.step("test-flashnext-proposal-pack-host", "Original Flash Next padded support, pack bytes and fingerprints").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pack, .filters = &.{"Flash Next proposal:"} })).step);
 }

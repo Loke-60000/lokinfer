@@ -110,6 +110,10 @@ tensorfold-native serve /path/to/checkpoint --temperature 0
 - `TF_FLASHNEXT_DRAFTS` (1 to 15, default 6) and `TF_FLASHNEXT_CONFIDENCE` (default -0.4) set the head's chain. A
   negative value keeps drafting while the drafts' probabilities multiply to at least its size (0.4 by default), a
   positive value keeps a later draft only at or above it, and 0 keeps every draft.
+- `TF_FLASHNEXT_DRAFT_VOCAB` picks the ids the head can draft. Unset or empty: the built-in list of 79,591 ids, which
+  covers English and code but leaves out about a sixth of the tokens the model writes in French or German, and most of
+  Japanese. `all`: every id, at about three times the draft head's bytes. A path: a file of ids, as the built-in list
+  is written. The startup line names the count. Drafts are checked, so replies are the same with any list.
 - `TF_FLASHNEXT_LOAD_THREADS` (1 to 32, default 8) packs the routed NVFP4 experts on that many threads at load, staged
   through at most 192 MiB of pinned memory: every layer on one GPU, and the MTP head's layer on rank 0 at `--tp 2`.
   1 keeps the one-expert loop. Other values are refused.
