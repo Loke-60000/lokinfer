@@ -221,3 +221,148 @@ test "a decision queued behind a closing host fails without running" {
     try std.testing.expectEqual(@as(usize, 0), Decider.calls);
     try std.testing.expect(asks[1].failed and asks[1].done);
 }
+
+/// A backend scoring in steps: each step feeds `job.rows` rows (0: the rest); done, label i scores the prompt's length
+/// plus i plus 100 times the identity, the mass 7.5.
+const Stepper = struct {
+    var drops: usize = 0;
+    var steps: usize = 0;
+
+    fn step(_: *anyopaque, job: *lanes.backend.ScoreJob) anyerror!bool {
+        steps += 1;
+        const left = job.prompt.len - job.fed;
+        job.fed += if (job.rows == 0) left else @min(left, job.rows);
+        job.state = @ptrFromInt(0x10); // a cache held between steps
+        if (job.fed < job.prompt.len) return false;
+        job.state = null;
+        for (job.logits, 0..) |*v, i| v.* = @floatFromInt(job.prompt.len + i + 100 * @as(usize, job.identity));
+        job.logsumexp = if (job.mass) 7.5 else 0;
+        return true;
+    }
+
+    fn drop(_: *anyopaque, job: *lanes.backend.ScoreJob) void {
+        drops += 1;
+        job.state = null;
+    }
+};
+
+fn stepperHost(gpa: std.mem.Allocator, cfg: *lanes.Config, target: *lanes.fake.Fake, vt: *lanes.backend.Backend.VTable, clock: *lanes.fake.FixedClock, core: *lanes.Engine) LaneHost {
+    const plain = target.backend();
+    vt.* = plain.vtable.*;
+    vt.score_step = Stepper.step;
+    vt.score_drop = Stepper.drop;
+    core.* = lanes.Engine.init(gpa, cfg, .{ .ptr = plain.ptr, .vtable = vt }, clock.clock());
+    return LaneHost.init(gpa, std.testing.io, core, .{ .lanes = 1 });
+}
+
+test "a score taken in steps feeds at most a round's rows, waits for the next round, and reads its identity" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vt: lanes.backend.Backend.VTable = undefined;
+    var clock: lanes.fake.FixedClock = .{};
+    var core: lanes.Engine = undefined;
+    var host = stepperHost(gpa, &cfg, &target, &vt, &clock, &core);
+    defer core.deinit();
+    defer scoring.close(&host);
+    var logits: [2]f64 = undefined;
+    var ask: scoring.Ask = .{ .prompt = &.{ 1, 2, 3, 4, 5, 6, 7 }, .labels = &.{ 8, 9 }, .logits = &logits, .mass = true, .identity = 2 };
+    try host.scores.asks.append(gpa, &ask);
+    scoring.answerWith(&host, 3); // a round beside decoding streams: 3 rows
+    try std.testing.expect(!ask.done and ask.job.?.fed == 3);
+    scoring.answerWith(&host, 3);
+    try std.testing.expect(!ask.done and ask.job.?.fed == 6);
+    scoring.answerWith(&host, 3);
+    try std.testing.expect(ask.done and !ask.failed);
+    try std.testing.expectEqualSlices(f64, &.{ 207, 208 }, &logits);
+    try std.testing.expectEqual(@as(f64, 7.5), ask.logsumexp);
+    try std.testing.expectEqual(@as(usize, 0), host.scores.running.items.len);
+}
+
+test "scores share a round's rows oldest first, and with nothing decoding each runs to its end" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vt: lanes.backend.Backend.VTable = undefined;
+    var clock: lanes.fake.FixedClock = .{};
+    var core: lanes.Engine = undefined;
+    var host = stepperHost(gpa, &cfg, &target, &vt, &clock, &core);
+    defer core.deinit();
+    defer scoring.close(&host);
+    var a_logits: [1]f64 = undefined;
+    var b_logits: [1]f64 = undefined;
+    var a: scoring.Ask = .{ .prompt = &.{ 1, 2, 3 }, .labels = &.{4}, .logits = &a_logits };
+    var b: scoring.Ask = .{ .prompt = &.{ 1, 2, 3 }, .labels = &.{4}, .logits = &b_logits };
+    try host.scores.asks.appendSlice(gpa, &.{ &a, &b });
+    scoring.answerWith(&host, 4);
+    try std.testing.expect(a.done and !b.done and b.job.?.fed == 1);
+    scoring.answerWith(&host, null); // idle: the rest now
+    try std.testing.expect(b.done and !b.failed);
+    try std.testing.expectEqualSlices(f64, &.{3}, &b_logits);
+}
+
+test "a score past TENSORFOLD_DECISION_MAX_TOKENS fails before a step, and a stop drops a score between steps" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vt: lanes.backend.Backend.VTable = undefined;
+    var clock: lanes.fake.FixedClock = .{};
+    var core: lanes.Engine = undefined;
+    var host = stepperHost(gpa, &cfg, &target, &vt, &clock, &core);
+    defer core.deinit();
+    const env = @import("sys").env;
+    try std.testing.expectEqual(@as(c_int, 0), env.setenv("TENSORFOLD_DECISION_MAX_TOKENS", "5", 1));
+    defer _ = env.unsetenv("TENSORFOLD_DECISION_MAX_TOKENS");
+    var logits: [1]f64 = undefined;
+    var long: scoring.Ask = .{ .prompt = &.{ 1, 2, 3, 4, 5, 6 }, .labels = &.{7}, .logits = &logits };
+    var half: scoring.Ask = .{ .prompt = &.{ 1, 2, 3, 4 }, .labels = &.{7}, .logits = &logits };
+    try host.scores.asks.appendSlice(gpa, &.{ &long, &half });
+    Stepper.steps = 0;
+    Stepper.drops = 0;
+    scoring.answerWith(&host, 2);
+    try std.testing.expect(long.done and long.failed);
+    try std.testing.expect(!half.done and half.job.?.state != null);
+    try std.testing.expectEqual(@as(usize, 1), Stepper.steps); // the long one never stepped
+    scoring.close(&host);
+    try std.testing.expect(half.done and half.failed);
+    try std.testing.expectEqual(@as(usize, 1), Stepper.drops);
+}
+
+test "an identity past 0 fails on a backend that scores only in one call" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    const plain = target.backend();
+    var vt = plain.vtable.*;
+    vt.score = Scorer.score;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, .{ .ptr = plain.ptr, .vtable = &vt }, clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+    try host.start();
+    defer host.stop();
+    var logits: [1]f64 = undefined;
+    try std.testing.expectError(error.Failed, host.engine().scoreAs(3, &.{1}, &.{2}, &logits, false));
+    _ = try host.engine().scoreAs(0, &.{1}, &.{2}, &logits, false);
+}
+
+test "score steps beside decoding streams take TENSORFOLD_DECISION_SHARE of the time at most" {
+    try std.testing.expectEqual(@as(i96, 900), scoring.owed(100, 0.1)); // 100 of every 1,000
+    try std.testing.expectEqual(@as(i96, 100), scoring.owed(100, 0.5));
+    try std.testing.expectEqual(@as(i96, 0), scoring.owed(100, 1)); // no share: steps every round
+    try std.testing.expectEqual(@as(i96, 0), scoring.owed(0, 0.1));
+}

@@ -177,6 +177,7 @@ pub const LaneHost = struct {
     const scored_vtable: Engine.VTable = blk: {
         var v = plain_vtable;
         v.score = scoring.score;
+        v.score_as = scoring.scoreAs;
         break :blk v;
     };
 

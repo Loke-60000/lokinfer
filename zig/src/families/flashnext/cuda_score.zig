@@ -20,6 +20,50 @@ pub fn labels(comptime Tri: type, e: *prompt.Engine, tri: Tri, context: usize, i
     return if (mass) logsumexp(row) else 0;
 }
 
+const ScoreJob = @import("lanes").backend.ScoreJob;
+
+/// One step of a decision's score (lanes ScoreJob), as `labels` scores it whole: the first step makes the decision's own
+/// cache with its identity's rows, each feeds `job.rows` more prompt rows (0: the rest), and the last reads the labels
+/// and frees the cache. Prompt fill gives the same rows at any cut, so the steps' answer is the whole pass's.
+pub fn stepJob(comptime Tri: type, e: *prompt.Engine, tri: Tri, context: usize, job: *ScoreJob) !bool {
+    const ids = job.prompt;
+    if (job.state == null) {
+        // every refusal before a cache is made
+        if (ids.len == 0 or ids.len > context or ids.len > prompt.max_tokens) return error.PromptOutsideContext;
+        if (job.labels.len == 0 or job.labels.len != job.logits.len) return error.UnexpectedTensor;
+        for (job.labels) |t| if (t >= prompt.vocabulary) return error.LabelOutsideVocabulary;
+        const seq = try e.gpa.create(prompt.Seq);
+        errdefer e.gpa.destroy(seq);
+        seq.* = try e.newSeq(ids.len);
+        seq.identity = job.identity;
+        job.state = seq;
+    }
+    errdefer dropJob(e, job);
+    const seq: *prompt.Seq = @ptrCast(@alignCast(job.state.?));
+    const left = ids.len - job.fed;
+    const n = if (job.rows == 0) left else @min(left, job.rows);
+    const last = n == left;
+    try e.forward(Tri, tri, seq, ids[job.fed..][0..n], .{ .logits = if (last) .last else .none });
+    job.fed += n;
+    if (!last) return false;
+    const row = std.mem.bytesAsSlice(u16, seq.logits[0 .. prompt.vocabulary * 2]);
+    for (job.labels, job.logits) |t, *v| {
+        v.* = mtp.promote(std.mem.littleToNative(u16, row[t]));
+        if (!std.math.isFinite(v.*)) return error.NonFiniteScore;
+    }
+    job.logsumexp = if (job.mass) try logsumexp(row) else 0;
+    dropJob(e, job);
+    return true;
+}
+
+/// Frees a score's cache between its steps (or after its last); none held: nothing to do.
+pub fn dropJob(e: *prompt.Engine, job: *ScoreJob) void {
+    const seq: *prompt.Seq = @ptrCast(@alignCast(job.state orelse return));
+    seq.deinit(e.gpa);
+    e.gpa.destroy(seq);
+    job.state = null;
+}
+
 /// The bf16 row's logsumexp in f64; a non-finite row is refused.
 fn logsumexp(row: []align(1) const u16) !f64 {
     var top: f64 = -std.math.inf(f64);
@@ -70,6 +114,7 @@ pub fn CapabilityCases(comptime Cuda: type) type {
                 const scores = vt.score != null;
                 try std.testing.expect(step != null and step == self.backend().vtable.prefill_step);
                 try std.testing.expectEqual(r == 0, scores);
+                try std.testing.expectEqual(r == 0, vt.score_step != null and vt.score_drop != null);
             }
         }
 
@@ -90,6 +135,17 @@ pub fn Hook(comptime Cuda: type, comptime Tri: type) type {
             if (self.ranks != null) return error.UnsupportedRankOperation;
             return labels(Tri, self.engine, self.tri(), self.context, ids, wanted, logits, mass);
         }
+
+        pub fn stepCall(ptr: *anyopaque, job: *ScoreJob) anyerror!bool {
+            const self: *Cuda = @ptrCast(@alignCast(ptr));
+            if (self.ranks != null) return error.UnsupportedRankOperation;
+            return stepJob(Tri, self.engine, self.tri(), self.context, job);
+        }
+
+        pub fn dropCall(ptr: *anyopaque, job: *ScoreJob) void {
+            const self: *Cuda = @ptrCast(@alignCast(ptr));
+            dropJob(self.engine, job);
+        }
     };
 }
 
@@ -97,5 +153,7 @@ pub fn Hook(comptime Cuda: type, comptime Tri: type) type {
 pub fn withoutScore(comptime scored: @import("lanes").backend.Backend.VTable) @import("lanes").backend.Backend.VTable {
     var v = scored;
     v.score = null;
+    v.score_step = null;
+    v.score_drop = null;
     return v;
 }
