@@ -220,7 +220,9 @@ route refuses it with HTTP 400. A request naming an identity id itself scores th
 Flash Next on CUDA takes a score in steps between decode rounds: while other streams decode, a round's steps feed at
 most `TENSORFOLD_DECISION_ROWS` prompt rows between the running scores (256 by default), and steps take at most
 `TENSORFOLD_DECISION_SHARE` of the engine's time (0.1 by default), so the streams keep decoding; with nothing decoding
-a score runs whole. On a GB10, a stream decoding 75.7 tok/s alone decoded 72.4 beside back-to-back decisions on a
+a score runs whole. A request's questions share their prompt's start (the chat template's opening and the input),
+which Flash Next reads once and keeps, then reads each question from a copy of that state: on a GB10, 8 questions on a
+1,809-token input took 1.61 s instead of 6.67. On a GB10, a stream decoding 75.7 tok/s alone decoded 72.4 beside back-to-back decisions on a
 1,806-token input, which took 4.3 s each meanwhile and 0.84 s on an idle server. A decision's own cache sits outside the streams' memory plan, so a prompt
 longer than `TENSORFOLD_DECISION_MAX_TOKENS` (16,384 by default) fails with HTTP 500.
 

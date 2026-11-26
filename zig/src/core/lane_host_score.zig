@@ -19,7 +19,8 @@ pub const Ask = struct {
     labels: []const u32,
     logits: []f64,
     mass: bool = false,
-    identity: u8 = 0, // the identity its request named (scoreAs), 0 the stock model
+    identity: u8 = 0, // the identity its request named (scoreAs, Decision.identity), 0 the stock model
+    branch_lse: []f64 = &.{}, // a decision's per-branch logsumexp, when asked
     job: ?ScoreJob = null, // a score the backend takes in steps (score_step), from its first step to its last
     branches: []const []const u32 = &.{},
     counts: []const usize = &.{},
@@ -67,7 +68,7 @@ pub fn decide(ctx: *anyopaque, d: *api.Decision) error{ Failed, Refused }!void {
         d.problem = "this engine reads text only: a decision with pictures is not supported";
         return error.Refused;
     }
-    var ask: Ask = .{ .kind = .decide, .prompt = d.trunk, .labels = d.labels, .logits = d.logits, .branches = d.branches, .counts = d.counts };
+    var ask: Ask = .{ .kind = .decide, .prompt = d.trunk, .labels = d.labels, .logits = d.logits, .branches = d.branches, .counts = d.counts, .identity = d.identity, .branch_lse = d.logsumexp };
     try put(h, &ask);
     if (ask.refused) {
         d.problem = ask.problem;
@@ -124,19 +125,21 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
     defer finished.deinit(h.gpa);
     if (backend.vtable.score_step) |step| {
         var budget = rows;
-        for (list) |a| if (a.kind == .score) {
-            if (a.prompt.len > envSize("TENSORFOLD_DECISION_MAX_TOKENS", max_tokens_default)) {
+        for (list) |a| {
+            var longest: usize = 0;
+            for (a.branches) |b| longest = @max(longest, b.len);
+            if (a.prompt.len + longest > envSize("TENSORFOLD_DECISION_MAX_TOKENS", max_tokens_default)) {
                 std.log.warn("lane host: a decision of {d} prompt tokens passes TENSORFOLD_DECISION_MAX_TOKENS", .{a.prompt.len});
                 a.failed = true;
                 finished.append(h.gpa, a) catch {};
                 continue;
             }
-            a.job = .{ .prompt = a.prompt, .labels = a.labels, .logits = a.logits, .mass = a.mass, .identity = a.identity };
+            a.job = .{ .prompt = a.prompt, .labels = a.labels, .logits = a.logits, .mass = a.mass or a.branch_lse.len > 0, .identity = a.identity, .branches = a.branches, .counts = a.counts, .branch_lse = a.branch_lse };
             h.scores.running.append(h.gpa, a) catch {
                 a.failed = true;
                 finished.append(h.gpa, a) catch {};
             };
-        };
+        }
         var i: usize = 0;
         while (i < h.scores.running.items.len) {
             if (budget != null and budget.? == 0) break;
@@ -160,7 +163,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
         }
     }
     for (list) |a| {
-        if (a.kind == .score and backend.vtable.score_step != null) continue; // taken above
+        if (backend.vtable.score_step != null) continue; // taken above, decisions packed or not
         defer finished.append(h.gpa, a) catch {};
         // a drain's deadline stops the queue: the started score finishes, the rest fail without running
         h.lock();

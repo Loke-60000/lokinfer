@@ -2,6 +2,7 @@
 const std = @import("std");
 const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
+const cuda = @import("cuda");
 
 /// One logit per label at the row after `ids` (bf16 widened), and the row's logsumexp in f64 when `mass` (else 0).
 pub fn labels(comptime Tri: type, e: *prompt.Engine, tri: Tri, context: usize, ids: []const u32, wanted: []const u32, logits: []f64, mass: bool) !f64 {
@@ -22,45 +23,108 @@ pub fn labels(comptime Tri: type, e: *prompt.Engine, tri: Tri, context: usize, i
 
 const ScoreJob = @import("lanes").backend.ScoreJob;
 
+/// A score's caches between its steps: `main` takes the prompt, then each branch; `trunk` keeps the shared trunk's state
+/// for the branches (a packed decision's only).
+const Held = struct { main: prompt.Seq, trunk: ?prompt.Seq = null };
+
 /// One step of a decision's score (lanes ScoreJob), as `labels` scores it whole: the first step makes the decision's own
-/// cache with its identity's rows, each feeds `job.rows` more prompt rows (0: the rest), and the last reads the labels
-/// and frees the cache. Prompt fill gives the same rows at any cut, so the steps' answer is the whole pass's.
+/// caches with its identity's rows, each feeds `job.rows` more rows (0: the rest), and the last reads the labels and
+/// frees the caches. A packed decision feeds its trunk once, keeps that state, then runs each branch from a copy of it.
+/// Prompt fill gives the same rows at any cut, so the steps' answers are the whole passes'.
 pub fn stepJob(comptime Tri: type, e: *prompt.Engine, tri: Tri, context: usize, job: *ScoreJob) !bool {
     const ids = job.prompt;
     if (job.state == null) {
         // every refusal before a cache is made
-        if (ids.len == 0 or ids.len > context or ids.len > prompt.max_tokens) return error.PromptOutsideContext;
+        var longest: usize = 0;
+        var labelled: usize = 0;
+        for (job.branches) |b| {
+            if (b.len == 0) return error.EmptyBranch;
+            longest = @max(longest, b.len);
+        }
+        for (job.counts) |c| labelled += c;
+        const cap = ids.len + longest;
+        if (ids.len == 0 or cap > context or cap > prompt.max_tokens) return error.PromptOutsideContext;
         if (job.labels.len == 0 or job.labels.len != job.logits.len) return error.UnexpectedTensor;
+        if (job.branches.len > 0 and (job.counts.len != job.branches.len or labelled != job.labels.len)) return error.UnexpectedTensor;
+        if (job.branch_lse.len != 0 and job.branch_lse.len != job.branches.len) return error.UnexpectedTensor;
         for (job.labels) |t| if (t >= prompt.vocabulary) return error.LabelOutsideVocabulary;
-        const seq = try e.gpa.create(prompt.Seq);
-        errdefer e.gpa.destroy(seq);
-        seq.* = try e.newSeq(ids.len);
-        seq.identity = job.identity;
-        job.state = seq;
+        const held = try e.gpa.create(Held);
+        errdefer e.gpa.destroy(held);
+        held.* = .{ .main = try e.newSeq(cap) };
+        held.main.identity = job.identity;
+        job.state = held;
     }
     errdefer dropJob(e, job);
-    const seq: *prompt.Seq = @ptrCast(@alignCast(job.state.?));
-    const left = ids.len - job.fed;
-    const n = if (job.rows == 0) left else @min(left, job.rows);
-    const last = n == left;
-    try e.forward(Tri, tri, seq, ids[job.fed..][0..n], .{ .logits = if (last) .last else .none });
-    job.fed += n;
-    if (!last) return false;
-    const row = std.mem.bytesAsSlice(u16, seq.logits[0 .. prompt.vocabulary * 2]);
-    for (job.labels, job.logits) |t, *v| {
-        v.* = mtp.promote(std.mem.littleToNative(u16, row[t]));
-        if (!std.math.isFinite(v.*)) return error.NonFiniteScore;
+    const held: *Held = @ptrCast(@alignCast(job.state.?));
+    if (job.fed < ids.len) {
+        const left = ids.len - job.fed;
+        const n = if (job.rows == 0) left else @min(left, job.rows);
+        const last = n == left;
+        try e.forward(Tri, tri, &held.main, ids[job.fed..][0..n], .{ .logits = if (last and job.branches.len == 0) .last else .none });
+        job.fed += n;
+        if (!last) return false;
+        if (job.branches.len == 0) {
+            try read(&held.main, job.labels, job.logits);
+            job.logsumexp = if (job.mass) try logsumexp(lastRow(&held.main)) else 0;
+            dropJob(e, job);
+            return true;
+        }
+        held.trunk = try e.newSeq(held.main.cap);
+        try copySeq(e, &held.trunk.?, &held.main);
+        if (job.rows != 0) return false; // the branches from the next round on
     }
-    job.logsumexp = if (job.mass) try logsumexp(row) else 0;
+    // branches: each from the trunk's state, as many as this step's rows hold (at least one)
+    var spent: usize = 0;
+    var at: usize = 0;
+    for (job.counts[0..job.branch]) |c| at += c;
+    while (job.branch < job.branches.len) {
+        const b = job.branches[job.branch];
+        if (spent > 0 and job.rows != 0 and spent + b.len > job.rows) return false;
+        try e.forward(Tri, tri, &held.main, b, .{});
+        const n = job.counts[job.branch];
+        try read(&held.main, job.labels[at..][0..n], job.logits[at..][0..n]);
+        if (job.branch_lse.len > 0) job.branch_lse[job.branch] = try logsumexp(lastRow(&held.main));
+        try copySeq(e, &held.main, &held.trunk.?);
+        at += n;
+        spent += b.len;
+        job.branch += 1;
+    }
     dropJob(e, job);
     return true;
 }
 
-/// Frees a score's cache between its steps (or after its last); none held: nothing to do.
+fn lastRow(seq: *const prompt.Seq) []align(1) const u16 {
+    return std.mem.bytesAsSlice(u16, seq.logits[0 .. prompt.vocabulary * 2]);
+}
+
+/// One logit per label from `seq`'s last row (bf16 widened); a non-finite score is refused.
+fn read(seq: *const prompt.Seq, wanted: []const u32, logits: []f64) !void {
+    const r = lastRow(seq);
+    for (wanted, logits) |t, *v| {
+        v.* = mtp.promote(std.mem.littleToNative(u16, r[t]));
+        if (!std.math.isFinite(v.*)) return error.NonFiniteScore;
+    }
+}
+
+/// `dst` as `src` stands: every cache buffer copied on the engine's stream, the n-gram history and the rows fed. Both are
+/// the same engine's contiguous caches at one capacity, so the buffers match one for one.
+fn copySeq(e: *prompt.Engine, dst: *prompt.Seq, src: *const prompt.Seq) !void {
+    if (dst.cap != src.cap or dst.paged != null or src.paged != null or src.media != null) return error.UnexpectedTensor;
+    for ([_][]cuda.DeviceBuffer{ dst.conv, dst.state, dst.kc, dst.vc, dst.ikc, dst.pooled }, [_][]cuda.DeviceBuffer{ src.conv, src.state, src.kc, src.vc, src.ikc, src.pooled }) |to, from| {
+        if (to.len != from.len) return error.UnexpectedTensor;
+        for (to, from) |d, s| try d.copyFrom(0, s.ptr, s.len, e.stream.handle);
+    }
+    try dst.tail.copyFrom(0, src.tail.ptr, src.tail.len, e.stream.handle);
+    dst.history = src.history;
+    dst.fed = src.fed;
+}
+
+/// Frees a score's caches between its steps (or after its last); none held: nothing to do.
 pub fn dropJob(e: *prompt.Engine, job: *ScoreJob) void {
-    const seq: *prompt.Seq = @ptrCast(@alignCast(job.state orelse return));
-    seq.deinit(e.gpa);
-    e.gpa.destroy(seq);
+    const held: *Held = @ptrCast(@alignCast(job.state orelse return));
+    held.main.deinit(e.gpa);
+    if (held.trunk) |*t| t.deinit(e.gpa);
+    e.gpa.destroy(held);
     job.state = null;
 }
 

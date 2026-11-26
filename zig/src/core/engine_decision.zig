@@ -13,4 +13,6 @@ pub const Decision = struct {
     read: usize = 0, // out: the trunk's tokens with its pictures expanded, plus every branch's
     problem: []const u8 = "", // out: why the engine refused (error.Refused), in `arena`
     arena: ?std.mem.Allocator = null, // the request's, for what the engine hands back
+    identity: u8 = 0, // the identity whose rows read it (TENSORFOLD_IDENTITIES' 1..n), 0 the stock model
+    logsumexp: []f64 = &.{}, // out, when given: each branch's vocabulary logsumexp at its label row
 };

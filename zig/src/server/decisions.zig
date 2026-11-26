@@ -1,6 +1,7 @@
 //! /v1/decisions checks a body the way 0.6.6 checks it, then scores through the engine hook when a family sets one.
 const std = @import("std");
 const json = @import("json");
+const api = @import("engine_api");
 const errors = @import("errors.zig");
 const fields = @import("fields.zig");
 const pyrepr = @import("pyrepr.zig");
@@ -358,6 +359,7 @@ fn labelRefuse(cx: *Cx, label: []const u8) errors.Refused {
 
 fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared, identity: u8) errors.Refused![]Scored {
     const scored = try cx.a.alloc(Scored, prepared.len);
+    if (try asOne(srv, cx, prepared, identity, scored)) return scored;
     for (prepared, scored) |item, *row| {
         const logits = try cx.a.alloc(f64, item.label_ids.len);
         @memset(logits, 0);
@@ -368,6 +370,42 @@ fn scoreAll(srv: *Server, cx: *Cx, prepared: []const Prepared, identity: u8) err
         row.* = .{ .logits = logits, .logsumexp = logsumexp };
     }
     return scored;
+}
+
+/// Every question in one packed decision when the engine takes them (Engine.decide): the prompts' shared start (the chat
+/// template's opening and the input) is read once and each question's own tokens after it; false: score one by one.
+fn asOne(srv: *Server, cx: *Cx, prepared: []const Prepared, identity: u8, scored: []Scored) errors.Refused!bool {
+    if (srv.engine.vtable.decide == null or prepared.len == 0) return false;
+    const first = prepared[0].prompt_ids;
+    var trunk = first.len;
+    for (prepared) |p| {
+        trunk = @min(trunk, std.mem.indexOfDiff(u32, first, p.prompt_ids) orelse first.len);
+        trunk = @min(trunk, p.prompt_ids.len - 1); // each question keeps a token of its own
+    }
+    if (trunk == 0) return false;
+    const branches = try cx.a.alloc([]const u32, prepared.len);
+    const counts = try cx.a.alloc(usize, prepared.len);
+    var labels: std.ArrayList(u32) = .empty;
+    for (prepared, branches, counts) |p, *b, *n| {
+        b.* = p.prompt_ids[trunk..];
+        n.* = p.label_ids.len;
+        try labels.appendSlice(cx.a, p.label_ids);
+    }
+    const logits = try cx.a.alloc(f64, labels.items.len);
+    @memset(logits, 0);
+    const lse = try cx.a.alloc(f64, prepared.len);
+    var d: api.Decision = .{ .trunk = first[0..trunk], .branches = branches, .counts = counts, .labels = labels.items, .logits = logits, .identity = identity, .logsumexp = lse, .arena = cx.a };
+    srv.engine.decide(&d) catch |e| switch (e) {
+        error.Unsupported => return false,
+        error.Refused => return cx.refuse(d.problem),
+        error.Failed => return cx.fail(.server, "decision scoring failed", .{}),
+    };
+    var at: usize = 0;
+    for (scored, counts, lse) |*row, n, s| {
+        row.* = .{ .logits = logits[at..][0..n], .logsumexp = s };
+        at += n;
+    }
+    return true;
 }
 
 fn build(cx: *Cx, body: Value, prepared: []const Prepared, scored: []const Scored) errors.Refused!Value {
