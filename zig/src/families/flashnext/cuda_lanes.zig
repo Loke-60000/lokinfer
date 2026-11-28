@@ -15,6 +15,7 @@ const slide_mod = @import("cuda_slide.zig");
 const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
+const kv_prompts = @import("core").kv_prompts;
 const be = lanes.backend;
 const ring = 1024;
 /// Streams a round takes at most (a round with more live streams takes them in turns).
@@ -39,13 +40,26 @@ pub fn Namespace(comptime Tri: type) type {
         pub const snap_restore = snaps.restore;
         pub const snap_drop = snaps.drop;
         pub const kept_disk = @import("cuda_disk.zig").Kept(@This()); // their disk image, as qwen3_5 declares its own
+        pub const share_disk = @import("cuda_disk.zig").SharedKept(@This()); // TF_KV_SHARE's: rows on the pool's pages
         /// TF_FLASHNEXT_KV_PAGES: the pool's lanes, the pages of a request's rows and a drafted window (kvl).
         pub const window_rows = kvl.window_rows;
         pub fn attach(p: *anyopaque, streams: u32, count: usize) !void {
             const own = of(p);
-            own.kv.pool = try kvl.Pool.init(own.gpa, own.engine, own.kv.layout.?, own.context, own.kv.head, streams, count);
-            own.kv.paged_only = kvl.pagedOnly() and streams > 0;
+            const engine_paged = kvl.enginePaged(); // the engine's own stream a lane beside the `streams` more
+            own.kv.pool = try kvl.Pool.init(own.gpa, own.engine, own.kv.layout.?, own.context, own.kv.head, if (engine_paged) streams + 1 else streams, count);
+            // TF_KV_SHARE keeps prompts as the pool's pages: no stream on caches of its own
+            own.kv.paged_only = engine_paged or ((kvl.pagedOnly() or try kv_prompts.sharing() > 0) and streams > 0);
         }
+        /// TF_KV_SHARE: the pool the shared store keeps prompts in (null: no stream on pages).
+        pub fn share_pool(p: *anyopaque) ?*@import("core").kv_pool.Pool {
+            const x = of(p).kv.pool orelse return null;
+            return if (of(p).kv.paged_only) &x.pool else null;
+        }
+        pub fn share_attach(p: *anyopaque, prompts: ?kv_prompts.Prompts) void {
+            of(p).kv.prompts = prompts;
+        }
+        /// TF_KV_SHARE: a kept state's DeltaNet states take the plan's slot (the layout's snap_bytes), its rows pages.
+        pub const share_kept_ppm: u32 = 0;
         pub fn fits(p: *anyopaque, rows: u32, max_tokens: u32) bool {
             return of(p).kv.fits(rows, max_tokens);
         }
@@ -98,6 +112,8 @@ pub fn Namespace(comptime Tri: type) type {
             follow: ?*const fn (*anyopaque) anyerror!void = null,
             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
             layout: ?@import("core").kv_pool.Layout = null,
+            /// TF_FLASHNEXT_ENGINE_PAGED: the first takes them too, its window planned as pages (free_streams 1).
+            engine_paged: bool = false,
             identities: bool = false, // TENSORFOLD_IDENTITIES loaded: a request may name one
             /// The startup line's name for the attention caches when not bf16 (null: cuda.zig's own words).
             kv_caches: ?[]const u8 = null,
@@ -153,6 +169,11 @@ pub fn Namespace(comptime Tri: type) type {
             part_draft: ?cuda.DeviceBuffer = null,
             /// Kept states its current prompt chunk fills on the way, until the cache takes them
             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
+            /// TF_KV_SHARE: the store's plan for its pass (owned), whether it keeps there (kvl.keepsStates) or only
+            /// tells the host it passed, and how many states it kept.
+            marks: []const u32 = &.{},
+            keeps: bool = false,
+            kept: u32 = 0,
         };
 
         const Parts = @import("cuda_lane_parts.zig").Parts;
@@ -300,10 +321,12 @@ pub fn Namespace(comptime Tri: type) type {
                 // a window's rows past the reply's last token (its drafts) still need cache slots
                 const cap = @min(ids.len + s.max_new + (if (drafting) mtp.max_rows else 0), prompt.max_tokens);
                 const from = self.kv.choose();
+                // TF_KV_SHARE: the lane's run first, its pages once the store's plan says which it adopts
+                const shared = self.ranks == null and from == .pool and self.kv.prompts != null;
                 // a contiguous lane's fixed-size buffers from the parts kept from an earlier stream
                 var part_seq: ?cuda.DeviceBuffer = null;
                 if (self.parts.on and self.ranks == null and from != .pool) part_seq = Parts.take(&self.parts.seqs, self.engine.driver, seq_parts.seqPartsBytes(self.engine.heads)) catch null;
-                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
+                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (shared) self.kv.pool.?.openRun(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
                     if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
                     self.lanes.removeByPtr(gop.key_ptr);
                     return err;
@@ -331,6 +354,10 @@ pub fn Namespace(comptime Tri: type) type {
                 }
 
                 s.cached = 0;
+                if (shared) {
+                    try self.share(s, l, cap);
+                    return l;
+                }
                 const saved = s.reuse.saved orelse return l;
                 const kept: *snap.Snap = @ptrCast(@alignCast(saved));
                 if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= ids.len) {
@@ -344,6 +371,30 @@ pub fn Namespace(comptime Tri: type) type {
                 }
                 return l;
             }
+            /// TF_KV_SHARE: the store's plan for the stream (its deepest kept state restored into the lane, its pages
+            /// adopted), then the rest of the lane's `cap` rows' pages.
+            fn share(self: *Cuda, s: *lanes.Stream, l: *Lane, cap: usize) !void {
+                const pool = self.kv.pool.?;
+                var adopt: std.ArrayList(u32) = .empty;
+                defer adopt.deinit(self.gpa);
+                const key = if (kv_prompts.cacheable(s)) kv_prompts.cacheKey(s) else null;
+                if (key) |k| {
+                    const got = try self.kv.prompts.?.plan(self.gpa, &pool.pool, k, s.history_len, s.shared_prefixes, @ptrCast(s), &adopt);
+                    if (got.from != l.seq.fed) { // the store's resume and the lane's restore disagree
+                        for (adopt.items) |id| pool.pool.release(id);
+                        self.gpa.free(got.marks);
+                        return error.KeptStateMismatch;
+                    }
+                    l.marks = got.marks;
+                    l.keeps = kvl.keepsStates(self.head != null, l.draft != null);
+                    if (got.from > 0) {
+                        l.filled = got.from;
+                        s.cached = got.from;
+                    }
+                }
+                try pool.cover(&l.seq, cap, adopt.items);
+            }
+
             /// One prompt chunk, rows picked as it starts, cut at a mark it cannot keep on the way; true once the last.
             fn step(self: *Cuda, s: *lanes.Stream, l: *Lane, _: u32) !bool {
                 const ids = s.prompt();
@@ -365,6 +416,13 @@ pub fn Namespace(comptime Tri: type) type {
                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
                 l.filled = if (last) null else cut.stop;
                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
+                if (self.kv.prompts) |pr| {
+                    if (l.keeps and !last and std.mem.indexOfScalar(u32, l.marks, @intCast(cut.stop)) != null) snaps.keep(self, s, l, cut.stop);
+                    // the host's prefix wait: the pass stands past these marks, kept or not
+                    if (s.reuse.hook) |k| for (l.marks) |m| if (m > at and m <= cut.stop) k.at(k.ptr, s, m);
+                    if (last and kv_prompts.cacheable(s)) pr.report(ids.len, s.cached, l.kept);
+                    return last;
+                }
                 if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
                 return last;
             }
@@ -410,6 +468,8 @@ pub fn Namespace(comptime Tri: type) type {
         fn dropLane(self: *Cuda, l: *Lane) void {
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
             snaps.dropPrepared(self, l);
+            self.gpa.free(l.marks);
+            l.marks = &.{};
             if (l.draft) |*d| d.deinit();
             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
             // the blocks after both: a state / spare swap may have left views of each in the other
@@ -596,12 +656,12 @@ pub fn Namespace(comptime Tri: type) type {
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
         }
 
-        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO, TF_FLASHNEXT_LOAD_THREADS, _HEAD_KV or _KV4 is refused at load before the loader takes a stream, a module or a buffer" {
+        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO, TF_FLASHNEXT_LOAD_THREADS, _HEAD_KV or _KV4, or TF_KV_SHARE without pages, is refused at load before the loader takes a stream, a module or a buffer" {
             const env = @import("sys").env;
             // every driver entry point undefined: the refusal must come before the first call
             var driver: cuda.Driver = undefined;
             const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
-            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads }, .{ "TF_FLASHNEXT_HEAD_KV", "fp16", error.BadHeadKv }, .{ "TF_FLASHNEXT_KV4", "values", error.BadKv4 } }) |bad| {
+            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads }, .{ "TF_FLASHNEXT_HEAD_KV", "fp16", error.BadHeadKv }, .{ "TF_FLASHNEXT_KV4", "values", error.BadKv4 }, .{ "TF_KV_SHARE", "4", error.FlashNextShareNeedsPages }, .{ "TF_KV_SHARE", "on", error.BadKvShare } }) |bad| {
                 _ = env.setenv(bad[0], bad[1], 1);
                 defer _ = env.unsetenv(bad[0]);
                 try std.testing.expectError(bad[2], open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));

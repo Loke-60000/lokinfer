@@ -7,6 +7,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
+        error.FlashNextShareRanks, error.FlashNextShareNeedsPages, error.BadKvShare => explain(err),
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported, error.BadHeadKv, error.BadKv4 => explain(err),
         error.IdentitiesNeedOneRank, error.IdentitiesMalformed, error.IdentitiesDuplicate, error.IdentitiesTooMany => explain(err),
         error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
@@ -24,6 +25,9 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.OutOfDeviceMemory => "the GPU had no memory left for this request's caches: retry once another request ends",
         error.BadFlashNextKvPages, error.BadFlashNextPageTest => "TF_FLASHNEXT_KV_PAGES and _PAGE_TEST take positions a page, a multiple of 4",
         error.FlashNextPagesUnsupported => "TF_FLASHNEXT_KV_PAGES needs one rank, our own glue and no --slide: unset it",
+        error.FlashNextShareRanks => "TF_KV_SHARE keeps Flash Next's prompts as one GPU's pool pages, and --tp 2 splits each stream over two ranks: serve without --tp, or unset TF_KV_SHARE",
+        error.FlashNextShareNeedsPages => "TF_KV_SHARE keeps Flash Next's prompts as the pool's pages: set TF_FLASHNEXT_KV_PAGES (256), or unset TF_KV_SHARE",
+        error.BadKvShare => "TF_KV_SHARE takes a nonnegative count of kept prompt states (0 or unset: the copy cache)",
         error.UnsupportedCheckpoint => "the checkpoint differs from the supported Flash Next CUDA layout; the log names its config field",
         error.BadDenseSplit => "TF_FLASHNEXT_SPLIT_DENSE takes 1 (split the BF16 dense projections at --tp 2, the default) or 0",
         error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH is not qualified with the dense split: unset it or set TF_FLASHNEXT_SPLIT_DENSE=0",
@@ -45,7 +49,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
 
 test "--tp refusals at load are worded, and a request's words stay out of a load's" {
     const t = @import("std").testing;
-    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue }) |e|
+    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue, error.FlashNextShareRanks, error.FlashNextShareNeedsPages, error.BadKvShare }) |e|
         try t.expect(open(e) != null);
     try t.expectEqualStrings(explain(error.UnsupportedLearningFormat).?, open(error.UnsupportedLearningFormat).?);
     try t.expectEqualStrings(explain(error.Fp8KvUnsupported).?, open(error.Fp8KvUnsupported).?);

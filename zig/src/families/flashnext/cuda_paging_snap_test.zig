@@ -215,3 +215,51 @@ fn pooledHead(kv: Kv, head_kv: Kv) !void {
     for (saved[0..n], Fake.copies[0..n]) |a, b| try std.testing.expectEqual([3]u64{ a[1], a[0], a[2] }, b);
     try std.testing.expectEqual(@as(usize, 150), head.len);
 }
+
+test "TF_KV_SHARE: a state on the store's pages copies the DeltaNet states and the n-gram tail alone, the head's rows left too" {
+    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| for ([_]bool{ false, true }) |drafting| try onPages(kv, drafting);
+}
+
+fn onPages(kv: Kv, drafting: bool) !void {
+    var d = Fake.driver();
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    var f: Fixture = undefined;
+    f.ids = .{ 7, 2, 11, 0 };
+    f.format = kv;
+    f.init(&d);
+    var seq = f.seq(&d);
+    var p = f.paged(&d);
+    p.head = .bf16;
+    seq.paged = p;
+    const Draft = @import("cuda_mtp_draft.zig").Draft;
+    var head = try Draft.initIn(std.testing.allocator, &d, 200, 8, 16, &p, 0xa000_0000, Draft.runBytes(8, 16));
+    defer head.deinit();
+    head.len = seq.fed;
+    const kept = try snap.saveAs(std.testing.allocator, &d, stream, &seq, if (drafting) &head else null, true);
+    defer snap.drop(std.testing.allocator, stream, kept);
+    try std.testing.expectEqual(@as(usize, 150), kept.at);
+    try std.testing.expectEqual(@as(usize, 0), kept.rows());
+    try std.testing.expectEqual(drafting, kept.head);
+    // the conv windows and states, then the tail: no page is read, and the head's rows stay on the pages
+    try std.testing.expectEqual(@as(usize, 2 * wt.linear_n + 1), Fake.n);
+    var off: u64 = 0;
+    for (Fake.copies[0..Fake.n]) |copy| {
+        try std.testing.expect(copy[1] < p.base or copy[1] == seq.tail.ptr);
+        try std.testing.expectEqual(kept.buf.ptr + off, copy[0]);
+        off += copy[2];
+    }
+    try std.testing.expectEqual(@as(u64, snap.bytesKv(0, .full, kv, null)), off);
+    // an in-pass mark writes its tail where this state's buffer holds it (Mark.rows)
+    try std.testing.expectEqual(off - snap.layout.tail_size, snap.layout.tail(kept.rows(), kv));
+    Fake.n = 0;
+    seq.fed = 0;
+    seq.history = .{ 0, 0 };
+    head.len = 0;
+    try snap.restore(stream, &seq, if (drafting) &head else null, kept);
+    try std.testing.expectEqual(@as(usize, 2 * wt.linear_n + 1), Fake.n);
+    try std.testing.expectEqual(@as(usize, 150), seq.fed);
+    try std.testing.expectEqual([2]i64{ 5, 9 }, seq.history);
+    if (drafting) try std.testing.expectEqual(@as(usize, 150), head.len);
+    // a drafting stream takes no state kept without the head's rows
+    if (!drafting) try std.testing.expectError(error.NoHeadState, snap.restore(stream, &seq, &head, kept));
+}

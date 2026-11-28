@@ -6,15 +6,8 @@ const engine = @import("cuda_engine.zig");
 const page_rows = @import("cuda_state.zig").page_rows;
 const Stream = @import("lanes").Stream;
 
-/// Image passes require the server's content key; text without a key retains its token identity.
-pub fn cacheKey(s: *const Stream) ?[]const u32 {
-    if (s.key.len != 0) return if (s.key.len == s.prompt_len) s.key else null;
-    return if (s.images.len == 0) s.prompt() else null;
-}
-
-pub fn cacheable(s: *const Stream) bool {
-    return s.prompt_logprobs == null and !s.untaught and s.embedding == null and cacheKey(s) != null;
-}
+pub const cacheKey = kp.cacheKey;
+pub const cacheable = kp.cacheable;
 
 /// Below 4 states a stream: that many, and their slots' --prompt-cache-gib where asking it keeps all, else the most.
 pub fn advice(states: usize, parallel: usize, l: kv.Layout, planned: ?kv.Budget) ?struct { states: usize, gib: ?u64, most: usize } {

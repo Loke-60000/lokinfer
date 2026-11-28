@@ -36,19 +36,53 @@ pub fn waiting(job: *const Job) bool {
 /// Whether `job`, picked for a lane, waits instead: a fill short of a cut its lookup would resume (lock held).
 pub fn waits(h: *LaneHost, job: *Job) bool {
     if (job.prefix.waited or h.prefix.ns <= 0 or !h.core.fills()) return false; // a request waits once: no cycle
-    const store = h.cache orelse return false;
+    if (!keyed(job.request)) return false;
+    if (h.cache) |store| return pick(h, job, Copies{ .h = h, .store = store });
+    if (h.shared) |store| return pick(h, job, Pages{ .store = store });
+    return false;
+}
+
+/// The host's copy store: a job's marks are its lookup's.
+const Copies = struct {
+    h: *LaneHost,
+    store: *@import("prompt_cache.zig").Store,
+
+    fn have(c: Copies, r: *const api.Request) u32 {
+        return if (c.store.find(r.cacheKey(), r.chunks, c.h.spans(r))) |e| e.at else 0;
+    }
+    fn gap(c: Copies) u32 {
+        return c.store.rules.min_gap;
+    }
+    fn serves(c: Copies, r: *const api.Request, l: *const Job, at: u32) bool {
+        return c.store.wouldServe(r.cacheKey(), r.chunks, c.h.spans(r), l.request.cacheKey(), c.h.spans(l.request), at);
+    }
+};
+
+/// TF_KV_SHARE's store over the family's pages: a fill's marks are the plan the store gave at its admission.
+const Pages = struct {
+    store: *@import("prompt_radix.zig").Store,
+
+    fn have(p: Pages, r: *const api.Request) u32 {
+        return p.store.have(r.cacheKey());
+    }
+    fn gap(p: Pages) u32 {
+        return p.store.rules.min_gap;
+    }
+    fn serves(p: Pages, r: *const api.Request, l: *const Job, at: u32) bool {
+        return p.store.wouldServe(r.cacheKey(), l.request.cacheKey(), at);
+    }
+};
+
+/// The fill whose furthest cut `store` (Copies or Pages) says would serve `job` past what it holds, waited for.
+fn pick(h: *LaneHost, job: *Job, store: anytype) bool {
     const r = job.request;
-    if (!keyed(r)) return false;
-    const spans = h.spans(r);
-    const have: u32 = if (store.find(r.cacheKey(), r.chunks, spans)) |e| e.at else 0;
-    const least = have +| @max(store.rules.min_gap, 1); // a cut this far past what is kept already
+    const least = store.have(r) +| @max(store.gap(), 1); // a cut this far past what is kept already
     var best: Waiting = .{};
     for (h.filling.items) |l| { // admitted fills never wait, so the oldest always runs
         if (!l.started or l.prefilled != null or l.request.background or !keyed(l.request)) continue;
         for (l.marks) |at| {
             if (at <= l.reached or at < least or at <= best.at) continue;
-            if (store.wouldServe(r.cacheKey(), r.chunks, spans, l.request.cacheKey(), h.spans(l.request), at))
-                best = .{ .leader = l, .id = l.id, .at = at };
+            if (store.serves(r, l, at)) best = .{ .leader = l, .id = l.id, .at = at };
         }
     }
     if (best.leader == null) return false;

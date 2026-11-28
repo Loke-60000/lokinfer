@@ -169,8 +169,9 @@ comptime {
     std.debug.assert(@sizeOf(RollJob) == 40 and @sizeOf(RollJobs) == 1608);
 }
 
-/// A prompt cache mark inside a pass: the stream's position `at` and the kept state's device buffer (base 0: none).
-pub const Mark = struct { at: usize = 0, base: u64 = 0 };
+/// A prompt cache mark inside a pass: the stream's position `at`, the kept state's device buffer (base 0: none) and the
+/// attention rows it holds before its n-gram tail (Snap.rows: `at`, or 0 for a state on the store's pages).
+pub const Mark = struct { at: usize = 0, base: u64 = 0, rows: usize = 0 };
 pub const max_marks = 2;
 
 /// TF_FLASHNEXT_VERIFY_HOST_LOGITS=1: drafted windows also copy their last row's scores to the host, as before.

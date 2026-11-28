@@ -28,6 +28,12 @@ pub const Entry = struct {
     branched: bool = false,
 };
 
+/// TF_KV_SHARE's disk tier: a state written before it goes (its tokens and `ahead` more, its pages in token order).
+pub const Spill = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32) void,
+};
+
 pub const Node = struct {
     parent: ?*Node,
     /// Tokens up to the end of this node.
@@ -54,6 +60,7 @@ pub const Tree = struct {
     held_pages: usize = 0,
     snaps: usize = 0,
     counts: Counts = .{},
+    spill: ?Spill = null,
 
     pub fn init(gpa: Allocator, family: Snapshots, pages: Pages, page: usize, ahead: usize) !Tree {
         const root = try gpa.create(Node);
@@ -206,15 +213,44 @@ pub const Tree = struct {
         return up;
     }
 
-    /// Frees the state at `n`, and the nodes below nothing keeps.
+    /// Frees the state at `n` (written to disk first with a spill), and the nodes below nothing keeps.
     pub fn evict(t: *Tree, n: *Node) void {
         const e = n.entry orelse return;
+        t.spillOne(n);
         t.family.vtable.drop(t.family.ptr, e.saved);
         t.gpa.free(e.last);
         n.entry = null;
         t.snaps -= 1;
         t.counts.evicted += 1;
         t.prune(n);
+    }
+
+    /// Every state the tree holds written to disk, nothing dropped (a closing server's, so a restart reads them back).
+    pub fn spillAll(t: *Tree) void {
+        t.spillBelow(t.root);
+    }
+
+    fn spillBelow(t: *Tree, n: *Node) void {
+        if (n.entry != null) t.spillOne(n);
+        for (n.kids.items) |k| t.spillBelow(k);
+    }
+
+    /// The state at `n` to the spill with its tokens and pages from the root; no memory for them: it is not written.
+    fn spillOne(t: *Tree, n: *Node) void {
+        const s = t.spill orelse return;
+        const e = n.entry orelse return;
+        const np = n.end / t.page;
+        const tokens = t.gpa.alloc(u32, n.end + t.ahead) catch return;
+        defer t.gpa.free(tokens);
+        const pages = t.gpa.alloc(u32, np) catch return;
+        defer t.gpa.free(pages);
+        var w: ?*Node = n;
+        while (w) |x| : (w = x.parent) if (x.parent) |p| {
+            @memcpy(pages[p.end / t.page ..][0..x.pages.len], x.pages);
+            @memcpy(tokens[p.end..][0 .. x.pages.len * t.page], x.tokens[0 .. x.pages.len * t.page]);
+        };
+        @memcpy(tokens[n.end..], n.tokens[n.pages.len * t.page ..][0..t.ahead]);
+        s.call(s.ctx, tokens, n.end, e.saved, pages);
     }
 
     /// Removes `start` and its parents while they hold no state and have nothing below them.

@@ -116,6 +116,24 @@ pub const Blob = struct {
     }
 };
 
+/// TF_KV_SHARE's disk tier: a kept state as its image is written and read, the family's snapshot of what is not rows
+/// and the pool pages holding its rows in token order. One the family makes (a blank to read into) and its `pages`
+/// come from the pool's allocator.
+pub const PagedState = struct { saved: *anyopaque, pages: []u32 };
+
+/// The tokens a stream's states are kept under: its content key (an image by its bytes, an identity apart from the stock
+/// model), else its prompt when it has no image; null: an image with no key, which no store may match by tokens.
+pub fn cacheKey(s: anytype) ?[]const u32 {
+    if (s.key.len != 0) return if (s.key.len == s.prompt_len) s.key else null;
+    return if (s.images.len == 0) s.prompt() else null;
+}
+
+/// Whether a stream's pass may resume and keep states: a key, every prompt row its own (no prompt logprobs), the rows
+/// the served model writes (an untaught pass leaves its learned neurons out) and a reply drawn (no embedding).
+pub fn cacheable(s: anytype) bool {
+    return s.prompt_logprobs == null and !s.untaught and s.embedding == null and cacheKey(s) != null;
+}
+
 /// TF_KV_SHARE=n: keep prompts as pool pages and at most n states past them (0, empty or unset: copies, as before).
 pub fn sharing() error{BadKvShare}!usize {
     const v = @import("profile").given(.TF_KV_SHARE) orelse return 0;

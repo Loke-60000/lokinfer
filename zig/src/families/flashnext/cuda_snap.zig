@@ -56,6 +56,14 @@ pub const Snap = struct {
     kv: Kv = .bf16,
     /// The format of the head's rows when it holds them (cuda_mtp_draft.zig headFormat).
     head_kv: Kv = .bf16,
+    /// TF_KV_SHARE: its attention rows (and the head's) stay on the pool's pages the shared store holds; it copies the
+    /// DeltaNet states and the n-gram tail alone.
+    paged: bool = false,
+
+    /// The attention rows its buffer holds: `at`, or none when they stay on the store's pages.
+    pub fn rows(s: *const Snap) usize {
+        return if (s.paged) 0 else s.at;
+    }
 };
 
 /// Where a kept state's pieces sit in its buffer (move's order) for a pass's marks (Hooks.marks): whole heads only.
@@ -115,7 +123,8 @@ fn attnOrder(layers: usize, at: usize, h: Heads, kv: Kv) [4]Piece {
     };
 }
 
-/// Each piece of the sequence (and the head's cache) to or from the buffer at `base`; .rows: the attention rows only.
+/// Each piece of the sequence (and the head's cache) to or from the buffer at `base`, its first `at` attention rows (0:
+/// the DeltaNet states and the tail alone); .rows: the attention rows only.
 fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
     const dr = stream.d;
     var off: u64 = 0;
@@ -164,24 +173,30 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
 
 /// A copy of `seq` (and of the head's cache, with `d`) as it stands after `seq.fed` tokens.
 pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft) !*Snap {
+    return saveAs(gpa, driver, stream, seq, d, false);
+}
+
+/// `save`; `paged`: the attention rows stay on the pages the shared store takes (Snap.paged).
+pub fn saveAs(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, paged: bool) !*Snap {
     const at = seq.fed;
     if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
-    const snap = try gpa.create(Snap);
-    errdefer gpa.destroy(snap);
-    const head_kv: ?Kv = if (d) |h| h.kv else null;
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(at, seq.heads, seq.kv, head_kv)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv, .head_kv = head_kv orelse .bf16 };
-    errdefer snap.buf.free();
-    errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
-    try move(stream, seq, d, snap.buf.ptr, at, .save);
+    const snap = try prepare(gpa, driver, at, seq.history, seq.heads, seq.kv, if (d) |h| h.kv else null, paged);
+    errdefer {
+        cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
+        snap.buf.free();
+        gpa.destroy(snap);
+    }
+    try move(stream, seq, d, snap.buf.ptr, snap.rows(), .save);
     try stream.synchronize();
     return snap;
 }
 
 /// A kept state for position `at` that a pass running past it fills (Hooks.marks); `finish` adds the attention rows.
-pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, heads: Heads, kv: Kv, head_kv: ?Kv) !*Snap {
+pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, heads: Heads, kv: Kv, head_kv: ?Kv, paged: bool) !*Snap {
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(at, heads, kv, head_kv)), .at = at, .history = history, .head = head_kv != null, .heads = heads, .kv = kv, .head_kv = head_kv orelse .bf16 };
+    snap.* = .{ .buf = undefined, .at = at, .history = history, .head = head_kv != null, .heads = heads, .kv = kv, .head_kv = head_kv orelse .bf16, .paged = paged };
+    snap.buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(snap.rows(), heads, kv, head_kv));
     return snap;
 }
 
@@ -190,7 +205,7 @@ pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !v
     if (seq.fed < snap.at) return error.NotAtMark;
     if (snap.kv != seq.kv) return error.KvFormat;
     if (d) |h| if (!snap.head or h.len < snap.at or h.kv != snap.head_kv) return error.NotAtMark;
-    try move(stream, seq, d, snap.buf.ptr, snap.at, .rows);
+    try move(stream, seq, d, snap.buf.ptr, snap.rows(), .rows);
 }
 
 /// `seq` (and the head's cache, with `d`) becomes `snap`'s state; refused before any copy when it cannot hold it.
@@ -200,7 +215,7 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
     if (snap.kv != seq.kv) return error.KvFormat;
     if (d) |h| if (!snap.head or snap.at > h.cap or h.kv != snap.head_kv) return error.NoHeadState;
     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
-    try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
+    try move(stream, seq, d, snap.buf.ptr, snap.rows(), .restore);
     try stream.synchronize();
     seq.history = snap.history;
     seq.fed = snap.at;

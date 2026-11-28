@@ -25,6 +25,13 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // the caches' format (TF_FLASHNEXT_KV4: NVFP4 rows beside --kv-cache fp8) and the MTP head's (TF_FLASHNEXT_HEAD_KV), likewise
     const kv = try @import("cuda_kv.zig").mainFor(o.kv8, if (std.c.getenv("TF_FLASHNEXT_KV4")) |v| std.mem.span(v) else null);
     _ = try @import("cuda_mtp_draft.zig").headSetting(kv);
+    const page_tokens = try @import("cuda_kv_lanes.zig").paging();
+    // TF_KV_SHARE keeps prompts as the pool's pages, which one rank's streams map (a rank keeps no store)
+    if (try @import("core").kv_prompts.sharing() > 0) {
+        if (o.tp != 1) return error.FlashNextShareRanks;
+        if (page_tokens == 0) return error.FlashNextShareNeedsPages;
+    }
+    if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
     const mode = try config.mode(gpa, io, dir);
     if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
@@ -32,8 +39,6 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (@import("cuda_round_graph.zig").enabled() and try @import("cuda_dense_split.zig").appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
-    const page_tokens = try @import("cuda_kv_lanes.zig").paging();
-    if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
     const Draft = @import("cuda_mtp_draft.zig").Draft;
     const late_fits = o.tp == 1;
@@ -127,8 +132,11 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
     own.engine.ngram.warm();
+    const engine_paged = page_tokens > 0 and @import("cuda_kv_lanes.zig").enginePaged();
     return .{
         .layout = own.kv.layout,
+        .engine_paged = engine_paged,
+        .free_streams = @intFromBool(engine_paged), // no window paid for the engine's own: it is a pool lane
         .vision = own.vision,
         .backend = own.backend(),
         .facts = own.facts(),

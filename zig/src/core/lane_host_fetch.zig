@@ -4,6 +4,7 @@ const api = @import("engine_api.zig");
 const LaneHost = @import("lane_host.zig").LaneHost;
 const Job = LaneHost.Job;
 const prefetch = @import("rows_prefetch.zig");
+const rows_store = @import("rows_store.zig");
 const write = @import("rows_write.zig");
 const Name = @import("rows_chain.zig").Name;
 
@@ -12,8 +13,7 @@ pub const Ticket = struct { looked: bool = false, name: ?Name = null, writing: ?
 
 /// Reads no queued request names go; then reads start for queued requests a disk state serves (the lock held).
 pub fn queue(h: *LaneHost) void {
-    const store = h.cache orelse return;
-    const r = store.disk orelse return;
+    const r = disk(h) orelse return;
     if (r.fetch) |f| f.sweep(h, named);
     if (h.admitted.items.len == 0) return; // alone: its state is read where it is admitted, as before
     var fetcher: ?*prefetch.Prefetch = null;
@@ -32,19 +32,39 @@ pub fn queue(h: *LaneHost) void {
                 continue;
             };
             job.fetch.writing = null;
-        } else if (prefetch.writing(store, q.cacheKey(), q.chunks, h.spans(q))) |name| {
+        } else if (writing(h, q)) |name| {
             job.fetch.writing = name;
             job.fetch.since = write.nowNs();
             continue;
         }
         job.fetch.looked = true;
-        job.fetch.name = f.start(r, prefetch.choose(store, q.cacheKey(), q.chunks, h.spans(q)) orelse continue);
+        job.fetch.name = f.start(r, choose(h, q) orelse continue);
     }
+}
+
+/// The disk tier of the host's store: the copy store's, or TF_KV_SHARE's store over the family's pages.
+fn disk(h: *LaneHost) ?*rows_store.Rows {
+    if (h.cache) |s| return s.disk;
+    return if (h.shared) |s| s.disk else null;
+}
+
+/// A save of a state serving `q` still being written, which the read would wait for.
+fn writing(h: *LaneHost, q: *const api.Request) ?Name {
+    if (h.cache) |s| return prefetch.writing(s, q.cacheKey(), q.chunks, h.spans(q));
+    const s = h.shared.?;
+    return prefetch.writingPast(s.disk.?, s.have(q.cacheKey()), q.cacheKey(), &.{}, &.{}, null);
+}
+
+/// The disk state a lookup of `q` would read back now, as that store's lookup chooses it.
+fn choose(h: *LaneHost, q: *const api.Request) ?usize {
+    if (h.cache) |s| return prefetch.choose(s, q.cacheKey(), q.chunks, h.spans(q));
+    const s = h.shared.?;
+    return s.diskChoice(q.cacheKey(), s.have(q.cacheKey()));
 }
 
 /// Whether queued `job` waits for its read: still going and inside the bound (the lock held).
 pub fn held(h: *LaneHost, job: *const Job) bool {
-    const r = (h.cache orelse return false).disk orelse return false;
+    const r = disk(h) orelse return false;
     const f = r.fetch orelse return false;
     if (job.fetch.writing) |name| {
         if (write.nowNs() - job.fetch.since >= f.limits.wait_ns) return false;
@@ -56,7 +76,7 @@ pub fn held(h: *LaneHost, job: *const Job) bool {
 
 /// Stop notifications after engine drain; a blocked read keeps only its private memory.
 pub fn stop(h: *LaneHost) void {
-    const f = ((h.cache orelse return).disk orelse return).fetch orelse return;
+    const f = (disk(h) orelse return).fetch orelse return;
     f.stopAt(write.nowNs());
 }
 

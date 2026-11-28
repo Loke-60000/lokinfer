@@ -41,6 +41,16 @@ pub fn pagesOf(comptime T: type, owner: *T, bytes: u64) Pages {
 }
 
 pub const Plan = pc.Plan;
+pub const Spill = tree_mod.Spill;
+
+/// TF_KV_SHARE's disk tier read back: a state reaching past `have` that pays to read, its rows in pages it holds.
+pub const Recall = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, prompt: []const u32, have: u32) ?Recalled,
+};
+
+/// A state read from disk: the family's snapshot, `at`, and the pages holding its rows (one hold each, `gpa`'s slice).
+pub const Recalled = struct { saved: Saved, at: u32, bytes: u64, pages: []u32 };
 /// A paged store's `keep`: whether the mark holds a state, and how many leading pages the stream swaps for the store's.
 pub const Kept = struct { held: bool, shared: usize };
 
@@ -50,6 +60,10 @@ pub const Store = struct {
     limits: Limits = .{},
     /// The tokens of recently planned shared cuts, hashed (at most SHARED_KEYS).
     shared_keys: std.ArrayList(u64) = .empty,
+    /// The disk tier's reads, asked before a lookup settles for what RAM holds (null: none).
+    recall: ?Recall = null,
+    /// The disk tier those reads come from, which the host's read-ahead reads for queued requests too (null: none).
+    disk: ?*pc.rows.Rows = null,
 
     const SHARED_KEYS = 64;
 
@@ -91,10 +105,51 @@ pub const Store = struct {
         return s.tree.deepest(prompt, (prompt.len - s.past()) / s.rules.page * s.rules.page, s.step());
     }
 
+    /// Whether a state `kept`'s pass keeps at `at` would serve `prompt`: a cut it may resume, the same tokens through it
+    /// and its lookahead, and a token of `prompt` left to prefill (the prefix wait's test, as the copy store's).
+    pub fn wouldServe(s: *const Store, prompt: []const u32, kept: []const u32, at: u32) bool {
+        const n = @as(usize, at) + s.rules.lookahead;
+        if (at == 0 or at % s.step() != 0 or at + s.past() > prompt.len or n > kept.len) return false;
+        return std.mem.eql(u32, prompt[0..n], kept[0..n]);
+    }
+
+    /// The disk state a lookup of `prompt` would read back past `have` (null: none): the longest it repeats, at a page
+    /// edge, that reads faster than its tokens past `have` prefill when both rates are known.
+    pub fn diskChoice(s: *const Store, prompt: []const u32, have_at: u32) ?usize {
+        const r = s.disk orelse return null;
+        var best: ?usize = null;
+        for (r.states.items, 0..) |*st, i| {
+            if (st.at <= have_at or st.at % s.rules.page != 0 or !r.matches(st, prompt, &.{}, &.{})) continue;
+            if (best != null and st.at <= r.states.items[best.?].at) continue;
+            if (r.prefill_rate > 0 and r.read_rate > 0 and @as(f64, @floatFromInt(st.own +| st.rows)) / r.read_rate >= @as(f64, @floatFromInt(st.at - have_at)) / r.prefill_rate) continue;
+            best = i;
+        }
+        return best;
+    }
+
+    /// The position a lookup of `prompt` would resume at now (0: none).
+    pub fn have(s: *const Store, prompt: []const u32) u32 {
+        return if (s.find(prompt)) |n| n.end else 0;
+    }
+
+    /// The marks `begin` would plan for `prompt` now (a new slice in `a`), with no restore, count or eviction: what the
+    /// host's prefix wait expects a fill to keep before the backend's own pass begins.
+    pub fn plannedMarks(s: *const Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32) ![]const u32 {
+        if (!s.on()) return a.alloc(u32, 0);
+        const found = s.find(prompt);
+        const all = try s.marks(a, prompt, if (found) |n| n.end else 0, history_len, shared, if (found) |n| n.entry.?.last else &.{});
+        var n: usize = 0;
+        for (all) |m| if (m / s.rules.page <= s.limits.pages) { // as `fitting` keeps them
+            @constCast(all)[n] = m;
+            n += 1;
+        };
+        return a.realloc(@constCast(all), n);
+    }
+
     /// Restores the longest state `prompt` resumes into `owner`, its pages into `adopt` (held once more); plans marks.
     pub fn begin(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, owner: ?*anyopaque, adopt: *std.ArrayList(u32)) !Plan {
         if (!s.on()) return .{ .marks = try a.alloc(u32, 0) };
-        const found = s.find(prompt);
+        const found = s.fromDisk(prompt, s.find(prompt));
         if (found == null) s.tree.counts.misses += 1;
         const resume_at: u32 = if (found) |n| n.end else 0;
         const planned = try s.marks(a, prompt, resume_at, history_len, shared, if (found) |n| n.entry.?.last else &.{});
@@ -119,6 +174,38 @@ pub const Store = struct {
             s.resumed(n, prompt, ok);
         }
         return .{ .from = from, .marks = marks_ };
+    }
+
+    /// The disk tier's state for `prompt` past `ram`, made a node of the tree; else `ram`.
+    fn fromDisk(s: *Store, prompt: []const u32, ram: ?*Node) ?*Node {
+        const r = s.recall orelse return ram;
+        const got = r.call(r.ctx, prompt, if (ram) |n| n.end else 0) orelse return ram;
+        const t = &s.tree;
+        defer {
+            for (got.pages) |id| t.pages.vtable.release(t.pages.ptr, id); // the tree holds what it took
+            t.gpa.free(got.pages);
+        }
+        const n = s.held(prompt, got) catch |err| {
+            t.family.vtable.drop(t.family.ptr, got.saved);
+            note("keeping {d} tokens read from disk failed ({s}); prefilling them", .{ got.at, @errorName(err) });
+            return ram;
+        };
+        return n;
+    }
+
+    /// `got` put in the tree as `prompt`'s state at `got.at`: its pages where the tree holds none, a room made first.
+    fn held(s: *Store, prompt: []const u32, got: Recalled) !*Node {
+        const t = &s.tree;
+        while (t.snaps + 1 > s.limits.snaps) t.evict(s.victim(prompt, null) orelse return error.NoRoom);
+        const path = try t.gpa.alloc(u32, got.pages.len);
+        defer t.gpa.free(path);
+        const last = try t.gpa.dupe(u32, prompt);
+        errdefer t.gpa.free(last);
+        const n = try t.insert(prompt[0 .. got.at + s.rules.lookahead], got.pages, path);
+        if (n.entry != null) return error.KeptAlready;
+        n.entry = .{ .saved = got.saved, .bytes = got.bytes, .born = @intCast(prompt.len), .used = t.clock, .last = last, .shared = false };
+        t.snaps += 1;
+        return n;
     }
 
     /// A restored state: it is now the prompt's (a failed restore drops it).

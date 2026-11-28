@@ -31,6 +31,12 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         job.marks = l.marks;
         reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
     } else |_| {};
+    // TF_KV_SHARE: the backend plans and keeps in its own store; the plan it would make now and its hook (how far the
+    // pass stands) are the prefix wait's
+    if (h.cache == null) if (h.shared) |store| if (!r.promptOnly() and r.prompt_logprobs == null and !r.untaught) {
+        job.marks = store.plannedMarks(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes) catch return !h.drop(job, "out of memory");
+        reuse.hook = .{ .ptr = job, .at = Job.kept };
+    };
     if (h.proposers) |ps| {
         job.custom = ps.make(ps.ctx, h.gpa, r.prompt, r.eos) catch return !h.drop(job, "the drafter could not start");
     } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return !h.drop(job, "the drafter could not start");

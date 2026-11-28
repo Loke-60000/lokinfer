@@ -19,16 +19,24 @@ pub fn Snaps(comptime Cuda: type) type {
             return old;
         }
 
+        /// Where the stream's pass keeps states: the shared store's plan when the lane keeps (TF_KV_SHARE), else the
+        /// prompt cache's.
+        pub fn marksOf(self: *const Cuda, s: *const lanes.Stream, l: anytype) []const u32 {
+            if (self.kv.prompts == null) return s.reuse.marks;
+            return if (l.keeps) l.marks else &.{};
+        }
+
         /// The chunk's stop: the first cache mark in [at, stop0) it cannot keep on the way; kept ones into `marks`.
         pub fn cut(self: *Cuda, s: *lanes.Stream, l: anytype, ids: []const u32, at: usize, stop0: usize, marks: *[parts.max_marks]parts.Mark) struct { stop: usize, kept: usize } {
             var n: usize = 0;
             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
             const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
-            for (s.reuse.marks) |m| if (m > at and m < stop0) {
+            const paged = self.kv.prompts != null; // the store keeps the rows as pages: a state holds the rest
+            for (marksOf(self, s, l)) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
-                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null)) |p| {
+                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null, paged)) |p| {
                         l.prepared[n] = p;
-                        marks[n] = .{ .at = m, .base = p.buf.ptr };
+                        marks[n] = .{ .at = m, .base = p.buf.ptr, .rows = p.rows() };
                         n += 1;
                         continue;
                     } else |_| {} // no room for it now: the pass stops at the mark as before
@@ -42,7 +50,19 @@ pub fn Snaps(comptime Cuda: type) type {
         pub fn handOver(self: *Cuda, s: *lanes.Stream, l: anytype, marks: []const parts.Mark) !void {
             for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, if (l.draft) |*d| d else null, p.?);
             try self.stream.synchronize();
-            if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
+            if (self.kv.prompts != null) {
+                for (marks) |m| keep(self, s, l, m.at);
+            } else if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
+        }
+
+        /// TF_KV_SHARE: the store takes the lane's pages below mark `at` and its state there (save); a failure keeps
+        /// nothing, and the pass goes on.
+        pub fn keep(self: *Cuda, s: *lanes.Stream, l: anytype, at: usize) void {
+            const pr = self.kv.prompts orelse return;
+            const key = @import("core").kv_prompts.cacheKey(s) orelse return;
+            if (self.kv.pool.?.keep(pr, &l.seq, key, at, @ptrCast(s))) |whole| {
+                if (whole) l.kept += 1;
+            } else |e| std.log.warn("flashnext: prompt pages not kept: {s}", .{@errorName(e)});
         }
 
         /// The kept states a chunk prepared that the cache did not take.
@@ -58,8 +78,11 @@ pub fn Snaps(comptime Cuda: type) type {
         }
 
         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
+            const self = of(ptr);
+            // TF_KV_SHARE: the rows are the store's pages, a state the rest (the layout's slot)
+            if (self.kv.prompts != null) return snap.bytesKv(0, self.engine.heads, self.engine.kv, null);
             // a state is sized by the larger head cache a stream may hold (bf16, cuda_mtp_draft.zig headFormat)
-            return snap.bytesKv(at, of(ptr).engine.heads, of(ptr).engine.kv, if (of(ptr).head != null) .bf16 else null);
+            return snap.bytesKv(at, self.engine.heads, self.engine.kv, if (self.head != null) .bf16 else null);
         }
 
         /// The owner stream's state, its prompt pass standing at `at` (a drafting stream's with the head's rows).
@@ -76,7 +99,7 @@ pub fn Snaps(comptime Cuda: type) type {
             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
             if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
-            return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
+            return try snap.saveAs(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null, self.kv.prompts != null);
         }
 
         pub fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) anyerror!void {

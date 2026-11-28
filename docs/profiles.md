@@ -46,7 +46,10 @@ Coverage includes:
   switches `TF_GLM_HOST_CACHE`, `TF_GLM_VISION_HOST` (off unless `1`) and `TF_GLM_PDL`, `TF_GLM_PROMPT_STEPS`,
   `TF_GLM_SHARED` (on unless `0`).
 - Nemotron and Nemotron Omni on CUDA: `TF_KV_PAGES`, with their existing default-on parser.
-- Gemma 4, Kolibri-1, Spark2.5, Dory and GLM on the core CUDA page adapter: `TF_KV_SHARE`, where the adapter is served.
+- Gemma 4, Kolibri-1, Spark2.5, Dory, GLM and Flash Next on the core CUDA page adapter: `TF_KV_SHARE`, where the
+  adapter is served. Flash Next needs `TF_FLASHNEXT_KV_PAGES` and one GPU, and puts every stream on the pool's pages.
+- Flash Next on CUDA: `TF_FLASHNEXT_ENGINE_PAGED=1` plans the engine's own stream as a pool lane, so its window's bytes
+  are pool pages instead of a window set aside beside the pool; the startup line says "the engine's own and N more".
   Dory's `TF_KV_SHARE` also puts its full-attention caches in pool pages, as `TENSORFOLD_DORY_KV_PAGES=1` does;
   with `TENSORFOLD_DORY_KV_PAGES=0` it refuses to load, by both names. With the switch unset, the startup line
   shows `TENSORFOLD_DORY_KV_PAGES=1 (arithmetic, TF_KV_SHARE)` and kept states carry the same identity as `=1`.
