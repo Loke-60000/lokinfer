@@ -119,7 +119,7 @@ pub const Pages = struct {
     /// Whether a lane is free, the pool can promise a request's pages now and a run of them is free.
     pub fn fits(p: *const Pages, prompt: usize, max_tokens: usize) bool {
         if (prompt > p.capacity or max_tokens > p.capacity - prompt) return false;
-        for (p.lanes) |x| if (!x.used) return p.pool.fits(p.need(prompt, max_tokens)) and p.pool.findRun(p.layout.runPages()) != null;
+        for (p.lanes) |x| if (!x.used) return p.pool.fits(p.need(prompt, max_tokens)) and p.pool.runFits(p.layout.runPages());
         return false;
     }
 

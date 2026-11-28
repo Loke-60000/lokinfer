@@ -132,8 +132,8 @@ test "a paged stream takes its request's pages, its table holds them in row orde
     try std.testing.expectEqualSlices(u32, &.{ 2, 3, 4, 5, 6 }, try p.open(2, 2000, 100));
     p.close(1);
     try expectEqual(@as(usize, 0), st1.capacity);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, try p.open(1, 600, 100)); // the last page given back, first
-    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, F.table(st1.table, 2));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, try p.open(1, 600, 100)); // the lowest free pages first
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, F.table(st1.table, 2));
     p.close(1);
     p.close(2);
     try expect(p.pool.idle() and p.pool.census().free == 8);

@@ -304,7 +304,16 @@ pub const Pool = struct {
         if (p.leased[id] == 0 or p.refs[id] < p.leased[id]) std.debug.panic("kv pool: page {d} released with no holder", .{id});
         p.ownership(id, p.refs[id] - 1, p.leased[id] - 1);
         if (p.refs[id] > 0) return;
-        p.free[p.nfree] = id;
+        p.give(id);
+    }
+
+    /// `id` back on the free stack, which stays in descending order so `take` and `hold` hand out the lowest free id:
+    /// streams' and kept states' pages settle at the bottom and the runs `findRun` takes from the top stay whole.
+    /// Freed pages used to go on top, so a run's pages went straight to the next kept state and broke every run.
+    fn give(p: *Pool, id: u32) void {
+        var i = p.nfree;
+        while (i > 0 and p.free[i - 1] < id) : (i -= 1) p.free[i] = p.free[i - 1];
+        p.free[i] = id;
         p.nfree += 1;
     }
 
@@ -340,8 +349,7 @@ pub const Pool = struct {
         if (p.refs[id] <= p.leased[id]) return error.NotHeld; // no holder past the leases' (callers drop theirs first)
         p.ownership(id, p.refs[id] - 1, p.leased[id]);
         if (p.refs[id] > 0) return;
-        p.free[p.nfree] = id;
-        p.nfree += 1;
+        p.give(id);
     }
 
     /// Promise `n` more pages to `l`, the store reclaiming first if it must; LaneMemory when they do not fit.
@@ -475,16 +483,36 @@ pub const Pool = struct {
 
     /// The first id of `k` consecutive free pages, highest first (the free stack hands out low ids), or null.
     pub fn findRun(p: *const Pool, k: usize) ?u32 {
+        return p.runAt(k, false);
+    }
+
+    /// Whether `k` consecutive pages could be had now, the store's idle pages counted free: `claimRun` evicts for them.
+    pub fn runFits(p: *const Pool, k: usize) bool {
+        return p.runAt(k, true) != null;
+    }
+
+    fn runAt(p: *const Pool, k: usize, idle_free: bool) ?u32 {
         if (k == 0 or k > p.refs.len) return null;
         var end = p.refs.len;
         while (end >= k) {
             const start = end - k;
-            const busy = for (p.refs[start..end], start..) |r, i| {
-                if (r != 0) break i;
+            const busy = for (p.refs[start..end], p.leased[start..end], start..) |r, l, i| {
+                if (r != 0 and !(idle_free and r == 1 and l == 0)) break i;
             } else null;
             if (busy) |i| end = i else return @intCast(start);
         }
         return null;
+    }
+
+    /// `findRun`, the store evicting idle states while no run is free: kept pages can sit anywhere, so pages enough in
+    /// count can still leave no run, and a stream would wait for another to end, or forever with none running.
+    fn reclaimRun(p: *Pool, k: usize) ?u32 {
+        while (true) {
+            if (p.findRun(k)) |start| return start;
+            const before = p.nfree;
+            for (p.reclaims.hooks()) |r| if (r.call(r.ctx, p.available() + 1)) break;
+            if (p.nfree == before) return null;
+        }
     }
 
     /// The highest first id of `k` free consecutive pages at a multiple of `step` (> 0), or null.
@@ -497,12 +525,13 @@ pub const Pool = struct {
         }
     }
 
-    /// `k` consecutive pages from `l`'s promise, held as one run until releaseRun; null: no such run is free now.
+    /// `k` consecutive pages from `l`'s promise, held as one run until releaseRun, the store evicting idle states for
+    /// them; null: no such run can be had now.
     pub fn claimRun(p: *Pool, l: *Lease, k: usize) ?u32 {
         p.enter();
         defer p.leave();
         if (l.promised < k) return null;
-        const start = p.findRun(k) orelse return null;
+        const start = p.reclaimRun(k) orelse return null;
         p.claimAt(l, start, k);
         return start;
     }
@@ -530,8 +559,7 @@ pub const Pool = struct {
         for (start..start + k) |id| {
             if (p.refs[id] != 1 or p.leased[id] != 1) std.debug.panic("kv pool: run page {d} released while not a run's", .{id});
             p.ownership(id, 0, 0);
-            p.free[p.nfree] = @intCast(id);
-            p.nfree += 1;
+            p.give(@intCast(id));
         }
     }
 

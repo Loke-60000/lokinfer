@@ -372,6 +372,64 @@ test "a run: consecutive pages from the top, from the stream's promise, back who
     try expectEqual(@as(usize, 10), p.available());
 }
 
+test "freed pages go back in order: the lowest free page is taken next, so a released run's pages stay one run" {
+    var p = try Pool.init(std.testing.allocator, 10, 1);
+    defer p.deinit();
+    var x: Lease = .{};
+    try p.promise(&x, 3);
+    try p.cover(&x, 3, null); // pages 0, 1, 2
+    var y: Lease = .{};
+    try p.promise(&y, 3);
+    try expectEqual(@as(?u32, 7), p.claimRun(&y, 3));
+    p.releaseRun(7, 3);
+    p.finish(&y);
+    var z: Lease = .{};
+    try p.promise(&z, 2);
+    try p.cover(&z, 2, null);
+    try expectEqual(@as(u32, 3), z.ids.items[0]); // not the run's 9 and 8, as a stack would hand them out
+    try expectEqual(@as(u32, 4), z.ids.items[1]);
+    try expectEqual(@as(?u32, 7), p.findRun(3));
+    p.finish(&x);
+    p.finish(&z);
+    try expect(p.idle());
+}
+
+test "a run no free gap holds: the store evicts idle states until one opens up, and runFits counts their pages" {
+    var p = try Pool.init(std.testing.allocator, 6, 1);
+    defer p.deinit();
+    const Kept = struct {
+        pool: *Pool,
+        held: std.ArrayList(u32) = .empty,
+        fn call(ctx: *anyopaque, want: usize) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            while (s.pool.available() < want) s.pool.release(s.held.pop() orelse return false);
+            return true;
+        }
+    };
+    var store: Kept = .{ .pool = &p };
+    defer store.held.deinit(std.testing.allocator);
+    var a: Lease = .{};
+    try p.promise(&a, 6);
+    try p.cover(&a, 6, null);
+    for ([_]u32{ 1, 4 }) |id| {
+        p.retain(id);
+        try store.held.append(std.testing.allocator, id);
+    }
+    p.finish(&a); // free: 0, 2, 3, 5; the store's: 1 and 4
+    try expectEqual(@as(?u32, null), p.findRun(3));
+    try expect(p.runFits(3) and !p.runFits(7));
+    var b: Lease = .{};
+    try p.promise(&b, 3);
+    try expectEqual(@as(?u32, null), p.claimRun(&b, 3)); // no store asked yet: it waits
+    try p.joinReclaim(.{ .ctx = &store, .call = Kept.call });
+    try expectEqual(@as(?u32, 3), p.claimRun(&b, 3)); // page 4 evicted, page 1 still kept
+    try expectEqual(@as(usize, 1), store.held.items.len);
+    p.releaseRun(3, 3);
+    p.finish(&b);
+    p.release(store.held.pop().?);
+    try expect(p.idle());
+}
+
 test "coverRun: a lease's pages as one run from a multiple of the alignment while one is free, else scattered" {
     const a = std.testing.allocator;
     var p = try Pool.init(a, 10, 1);
