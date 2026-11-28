@@ -84,8 +84,7 @@ pub fn freeOrPend(p: *Pool, id: u32) void {
     if (r.token(id) > r.settled) return r.pending.appendAssumeCapacity(id); // reserved before its mark
     clear(p, id);
     if (p.freed) |f| f.call(f.ctx, id);
-    p.free[p.nfree] = id;
-    p.nfree += 1;
+    p.give(id); // the free stack's order: kv_pool.zig Pool.give
 }
 
 /// The forwards up to `token` are done: pages they read become free, then each retired page's promise goes back.
@@ -102,8 +101,7 @@ pub fn settle(p: *Pool, token: u64) error{LaneMemory}!void {
         } else {
             clear(p, id);
             if (p.freed) |f| f.call(f.ctx, id);
-            p.free[p.nfree] = id;
-            p.nfree += 1;
+            p.give(id);
         }
     }
     r.pending.shrinkRetainingCapacity(keep);

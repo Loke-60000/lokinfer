@@ -34,7 +34,8 @@ fn firstTrim(context: usize, high: bool) !usize {
     try kv.retirement.settle(&pool, 7);
     try t.expectEqual(@as(usize, 0), pool.census().pending);
     try t.expectEqual(@as(usize, dropped), lease.promised);
-    for (0..dropped) |i| try t.expectEqual(base + @as(u32, @intCast(used - i - 1)), try pool.take(&lease));
+    // the free stack hands out the lowest free id (Pool.give): the freed rows' pages low, the pool's bottom pages high
+    for (0..dropped) |i| try t.expectEqual(if (high) @as(u32, @intCast(i)) else base + @as(u32, @intCast(used - dropped + i)), try pool.take(&lease));
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u32{ pool.refs, pool.leased, pool.free[0..pool.nfree], lease.ids.items }) |part|
         hash.update(std.mem.sliceAsBytes(part));

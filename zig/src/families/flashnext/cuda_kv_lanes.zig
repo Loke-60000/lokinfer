@@ -213,7 +213,7 @@ pub const Pool = struct {
     pub fn fits(p: *const Pool, cap: usize) bool {
         if (cap > p.capacity + windowRows()) return false;
         const k = p.layout.runPages();
-        for (p.lanes) |x| if (!x.used) return p.pool.fits(p.layout.pages(cap) + k) and p.pool.findRun(k) != null;
+        for (p.lanes) |x| if (!x.used) return p.pool.fits(p.layout.pages(cap) + k) and p.pool.runFits(k);
         return false;
     }
 
