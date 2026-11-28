@@ -398,15 +398,21 @@ pub fn make(r: *Rows, _: std.Io, limits: Limits) !*Prefetch {
 /// A compatible staged save is not readable until the engine publishes its complete files and state index.
 pub fn writing(s: *pc.Store, prompt: []const u32, starts: []const u32, spans: []const modes.Span) ?Name {
     const r = s.disk orelse return null;
-    const w = r.worker orelse return null;
     const have = s.find(prompt, starts, spans);
-    var at: u32 = if (have) |e| e.at else 0;
+    return writingPast(r, if (have) |e| e.at else 0, prompt, starts, spans, s);
+}
+
+/// `writing` past `have_at` on `r`; `budget`: the copy store whose budget a state must fit (null: TF_KV_SHARE's store,
+/// whose states read into pool pages).
+pub fn writingPast(r: *Rows, have_at: u32, prompt: []const u32, starts: []const u32, spans: []const modes.Span, budget: ?*const pc.Store) ?Name {
+    const w = r.worker orelse return null;
+    var at = have_at;
     var name: ?Name = null;
     var jobs: [write.io.max_jobs]?*write.io.Job = undefined;
     w.cancellations(&jobs);
     for (jobs) |job| if (job) |j| {
         if (j.generation != w.generation.load(.acquire) or j.at <= at) continue;
-        if (s.most == 0 or r.blankBytes(j.at) > s.budget) continue;
+        if (budget) |s| if (s.most == 0 or r.blankBytes(j.at) > s.budget) continue;
         const state: rows_store.State = .{ .name = j.name, .at = j.at, .tokens = j.tokens, .spans = j.spans, .starts = j.starts, .own = 0, .rows = 0, .used = 0, .shared = j.shared };
         if (!r.matches(&state, prompt, starts, spans)) continue;
         name = j.name;

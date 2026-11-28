@@ -242,15 +242,41 @@ pub fn keptDisk(comptime F: type) ?type {
 pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, root: []const u8, kernels: ?[]const u8, loaded: anytype, store: *api.prompt_cache.Store) !void {
     // a module that opens the store itself (several ranks' parts, say) declares attach, and takes identityOf from here
     if (comptime @hasDecl(K, "attach")) return K.attach(a, io, ctx, o, root, kernels, loaded, store) else {
-        if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
-        const p = try K.probe(a, io, loaded.backend, loaded.target);
-        const staging = stagingOf(K, loaded.target);
-        const id = try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" });
-        // a kept image's key also binds the prompt's files and a drafter's checkpoint (native/cuda_kept.zig)
-        const key = if (comptime @hasDecl(K, "prompted")) try K.prompted(a, io, o, id) else id;
+        const id = try keptIdentity(K, name, a, io, ctx, o, kernels, loaded);
         const longest: u32 = if (comptime @hasDecl(K, "longest")) K.longest(loaded.target) else 0;
-        try open(o, root, key, p.rate, store, name, staging, longest);
+        try open(o, root, id.id, id.rate, store, name, stagingOf(K, loaded.target), longest);
     }
+}
+
+/// The identity of disk module K's states (its probe on this thread, its facts and policy) and the prompt rate the
+/// probe measured: the directory a store of either kind (copies, or TF_KV_SHARE's pages) reads and writes.
+pub fn keptIdentity(comptime K: type, name: []const u8, a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, kernels: ?[]const u8, loaded: anytype) !struct { id: u64, rate: f64 } {
+    if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
+    const p = try K.probe(a, io, loaded.backend, loaded.target);
+    const id = try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" });
+    // a kept image's key also binds the prompt's files and a drafter's checkpoint (native/cuda_kept.zig)
+    const key = if (comptime @hasDecl(K, "prompted")) try K.prompted(a, io, o, id) else id;
+    return .{ .id = key, .rate = p.rate };
+}
+
+/// TF_KV_SHARE's disk tier for a family on the core pool (F.share_disk): the store opened under `id`, as `open` does.
+pub fn attachShared(comptime F: type, o: api.Open, root: []const u8, id: u64, rate: f64, prompts: anytype) !void {
+    var opts = options(o, root, id, prompts.store.rules);
+    opts.slots = null; // the tree's snapshot slots bound RAM (TF_KV_SHARE=n), not --checkpoint-slots
+    try prompts.attachDisk(F, opts, rate);
+    const r = prompts.disk.?;
+    std.log.info("{s}: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB), written as the shared store evicts them", .{ F.model_type, r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20 });
+}
+
+/// The disk store's options under `o` for identity `id` and a store's rules.
+fn options(o: api.Open, root: []const u8, id: u64, rules: anytype) rows.Options {
+    const gibs = struct {
+        fn bytes(g: f64) u64 {
+            return @intFromFloat(g * (1 << 30));
+        }
+    }.bytes;
+    // --spill-gib: evicted states only (or with --learn-conversations, both); --checkpoint-slots bounds RAM beside it
+    return .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = rules.lookahead, .planned = rules.planned, .grid = rules.grid, .spill = o.spill, .slots = @import("disk_spill.zig").slots(o) };
 }
 
 /// K.staging, else null (the store's default); a K that declares attach opens the store itself, its staging unread.
@@ -259,13 +285,7 @@ fn stagingOf(comptime K: type, t: anytype) ?u64 {
 }
 
 fn open(o: api.Open, root: []const u8, id: u64, rate: f64, store: *api.prompt_cache.Store, name: []const u8, staging: ?u64, longest: u32) !void {
-    const gibs = struct {
-        fn bytes(g: f64) u64 {
-            return @intFromFloat(g * (1 << 30));
-        }
-    }.bytes;
-    // --spill-gib: evicted states only (or with --learn-conversations, both); --checkpoint-slots bounds RAM beside it
-    var opts: rows.Options = .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .spill = o.spill, .slots = @import("disk_spill.zig").slots(o) };
+    var opts = options(o, root, id, store.rules);
     if (staging) |bytes| opts.staging_bytes = bytes; // else the store's own default
     opts.longest = longest; // a whole state at the served window: core prices the permit (rows.attach)
     const r = try rows.attach(store.gpa, store, opts);

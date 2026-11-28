@@ -339,7 +339,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         return null;
     }
     const share = try prompt_pages.wanted(F, loaded); // TF_KV_SHARE: the cache is pool pages, kept by the family's store
-    if (o.learn_conversations and share) {
+    if (o.learn_conversations and share and !@hasDecl(F, "share_disk")) { // a family with a paged image spills through its store
         problem.* = "--learn-conversations writes the host prompt cache's states, and TF_KV_SHARE keeps prompts as pool pages instead: serve with one of the two";
         return null;
     }
@@ -424,7 +424,14 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     errdefer if (h.store) |store| kv_pages.closeStore(gpa, store);
     const share_limit = if (!share) 0 else if (counted.slots != null) paged.?.snaps else try @import("core").kv_prompts.sharing(); // what its slots hold
     if (comptime @hasDecl(F, "share_attach")) if (@import("cuda_streams.zig").opensStore(F, share, cache, share_limit)) {
+        // the disk's identity probed first: its pass keeps a copy, as a server without TF_KV_SHARE names its files
+        const disk_id = if (comptime @hasDecl(F, "share_disk")) if (o.learn_conversations) if (o.learn) |_| try cuda_disk.keptIdentity(cuda_disk.keptDisk(F).?, F.model_type, a, io, &g.ctx, o, kernels, loaded) else null else null else null;
         h.prompts = try prompt_pages.Adapter.open(F, gpa, loaded.target, @intCast(layout.?.page_tokens), share_limit);
+        if (comptime @hasDecl(F, "share_disk")) if (disk_id) |id| cuda_disk.attachShared(F, o, o.learn.?, id.id, id.rate, h.prompts.?) catch |e| {
+            h.prompts.?.close();
+            h.prompts = null;
+            return e;
+        };
     };
     errdefer if (h.prompts) |x| x.close();
     var conversations = false;

@@ -6,6 +6,8 @@ const snaps = @import("cuda_snaps.zig");
 const radix = api.prompt_radix;
 const kv = core.kv_pool;
 const hooks = core.kv_prompts;
+const pc = api.prompt_cache;
+const rows = pc.rows;
 const Allocator = std.mem.Allocator;
 
 /// Whether the family keeps prompts this way: it declares the hooks, its streams are on pages and TF_KV_SHARE is set.
@@ -31,6 +33,7 @@ pub const Adapter = struct {
     store: radix.Store,
     detach: *const fn (*anyopaque) void,
     target: *anyopaque,
+    disk: ?*rows.Rows = null, // --spill-gib: states the tree evicts, written first and read back (attachDisk)
 
     /// The family's store, its pool's reclaim evicting the tree's idle pages; null: the family has no pool.
     pub fn open(comptime F: type, gpa: Allocator, target: anytype, page_tokens: u32, snap_limit: usize) !?*Adapter {
@@ -62,12 +65,66 @@ pub const Adapter = struct {
         };
     }
 
-    /// The family stops calling, the pool's reclaim goes, the tree drops its states and releases its pages.
+    /// The family stops calling, the pool's reclaim goes, the tree drops its states and releases its pages; with a
+    /// disk, every state is written first, so a restart reads them back.
     pub fn close(x: *Adapter) void {
         x.detach(x.target);
         x.pool.leaveReclaim(x);
+        if (x.disk) |r| {
+            if (r.spill != .off) x.store.tree.spillAll();
+            rows.write.stop(r, rows.write.nowNs() + 30 * std.time.ns_per_s);
+        }
         x.store.deinit();
+        if (x.disk) |r| r.deinit();
         x.gpa.destroy(x);
+    }
+
+    /// --spill-gib with TF_KV_SHARE: the disk tier under `o` in the family's paged image (F.share_disk), each state
+    /// the tree evicts written before its pages go, and a lookup reaching past what RAM holds read back.
+    pub fn attachDisk(x: *Adapter, comptime F: type, o: rows.Options, prefill_rate: f64) !void {
+        const r = try rows.Rows.open(x.gpa, .{ .ptr = x.target, .vtable = &F.share_disk.vtable }, o);
+        r.prefill_rate = prefill_rate;
+        x.disk = r;
+        x.store.disk = r;
+        x.store.tree.spill = .{ .ctx = x, .call = spill };
+        x.store.recall = .{ .ctx = x, .call = recall };
+    }
+
+    /// A state leaving the tree written to disk now, its rows read from the pages it still holds.
+    fn spill(ctx: *anyopaque, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32) void {
+        const x = of(ctx);
+        const r = x.disk orelse return;
+        var state: hooks.PagedState = .{ .saved = saved, .pages = @constCast(pages) };
+        var e: pc.Entry = .{ .tokens = @constCast(tokens), .at = at, .saved = &state, .bytes = 0, .born = at, .used = 0, .last = &.{} };
+        rows.write.queued(r, &e, &.{});
+        rows.write.evicted(r, &e); // written (or staged) before it returns: the pages may go
+        rows.write.dropped(r, &e);
+    }
+
+    /// The disk state the store chooses for `prompt` past `have` (diskChoice), read into pages made free first (so
+    /// holding them evicts nothing mid-read), from the host's read-ahead when it read it; null: none, or it failed.
+    fn recall(ctx: *anyopaque, prompt: []const u32, have: u32) ?radix.Recalled {
+        const x = of(ctx);
+        const r = x.disk orelse return null;
+        rows.write.reap(r);
+        const best = x.store.diskChoice(.of(prompt), have) orelse return null;
+        const name = r.states.items[best].name;
+        const at = r.states.items[best].at;
+        if (!x.store.reclaim(at / x.store.rules.page)) return null;
+        const i = r.find(name) orelse return null; // the room it made spilled past the disk's cap and took it
+        const saved = rows.read.read(r, i) catch |err| {
+            if (!@import("builtin").is_test) std.log.warn("prompt cache: disk restore of {d} tokens failed ({s}); prefilling them", .{ at, @errorName(err) });
+            return null;
+        };
+        const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
+        const pages = x.gpa.dupe(u32, w.pages) catch {
+            r.family.vtable.drop(r.family.ptr, saved);
+            return null;
+        };
+        x.pool.gpa.free(w.pages); // the holds are the tree's to take now; the family made `w` from the pool's gpa
+        const inner = w.saved;
+        x.pool.gpa.destroy(w);
+        return .{ .saved = inner, .at = at, .bytes = x.store.tree.family.vtable.bytes(x.store.tree.family.ptr, at), .pages = pages };
     }
 
     fn of(ctx: *anyopaque) *Adapter {
@@ -215,4 +272,137 @@ test "TF_KV_SHARE: a state past the unpaged cache's whole budget names it where 
     try testing.expect(std.mem.indexOf(u8, hint(Fake, paged), "TF_KV_SHARE=n") != null);
     try testing.expectEqualStrings("", hint(Fake, windows)); // a window a stream: the store cannot share
     try testing.expectEqualStrings("", hint(struct {}, paged)); // a family without the store's hooks
+}
+
+/// A family on a real pool whose states keep 16 bytes of their own and rows of 4 bytes a token on 256-token pages
+/// (host memory standing in for the device), with TF_KV_SHARE's disk image over them.
+const Paged = struct {
+    pool: kv.Pool,
+    mem: [8][256 * row]u8 = @splat(@splat(0)),
+    prompts: ?hooks.Prompts = null,
+    restored: ?*State = null,
+
+    const row = 4;
+    const State = struct { at: u32, own: [16]u8 };
+
+    fn of(p: *anyopaque) *Paged {
+        return @ptrCast(@alignCast(p));
+    }
+    pub fn share_pool(p: *anyopaque) ?*kv.Pool {
+        return &of(p).pool;
+    }
+    pub fn share_attach(p: *anyopaque, prompts: ?hooks.Prompts) void {
+        of(p).prompts = prompts;
+    }
+    pub fn snap_bytes(_: *anyopaque, _: u32) u64 {
+        return 16;
+    }
+    pub fn snap_save(_: *anyopaque, _: ?*anyopaque, at: u32) anyerror!*anyopaque {
+        const st = try testing.allocator.create(State);
+        st.* = .{ .at = at, .own = undefined };
+        for (&st.own, 0..) |*b, i| b.* = @intCast(i * 7 + at % 251);
+        return st;
+    }
+    pub fn snap_restore(p: *anyopaque, _: ?*anyopaque, saved: *anyopaque) anyerror!void {
+        of(p).restored = @ptrCast(@alignCast(saved));
+    }
+    pub fn snap_drop(_: *anyopaque, saved: *anyopaque) void {
+        testing.allocator.destroy(@as(*State, @ptrCast(@alignCast(saved))));
+    }
+    pub const snap_lookahead: u32 = 0;
+
+    pub const share_disk = struct {
+        const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter };
+        pub const vtable: pc.Snapshots.VTable = .{ .bytes = snap_bytes, .save = snap_save, .restore = snap_restore, .drop = drop, .rows = &image };
+
+        fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+            try out.append(a, .{ .bytes = 16 });
+            try out.append(a, .{ .bytes = @as(u64, at) * row, .row = row });
+        }
+        /// Byte `off` of a paged state's image: its own bytes, then each row on its page.
+        fn byte(p: *Paged, w: *hooks.PagedState, off: u64) *u8 {
+            const st: *State = @ptrCast(@alignCast(w.saved));
+            if (off < 16) return &st.own[@intCast(off)];
+            const r: usize = @intCast((off - 16) / row);
+            return &p.mem[w.pages[r / 256]][(r % 256) * row + @as(usize, @intCast((off - 16) % row))];
+        }
+        fn gather(ptr: *anyopaque, saved: pc.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
+            var o: usize = 0;
+            for (ranges) |g| for (0..g.len) |k| {
+                out[o] = byte(of(ptr), @ptrCast(@alignCast(saved)), g.off + k).*;
+                o += 1;
+            };
+        }
+        fn scatter(ptr: *anyopaque, saved: pc.Saved, ranges: []const rows.image.Range, in: []const u8) anyerror!void {
+            var o: usize = 0;
+            for (ranges) |g| for (0..g.len) |k| {
+                byte(of(ptr), @ptrCast(@alignCast(saved)), g.off + k).* = in[o];
+                o += 1;
+            };
+        }
+        fn blank(ptr: *anyopaque, at: u32) anyerror!pc.Saved {
+            const pool = &of(ptr).pool;
+            const st = try testing.allocator.create(State);
+            errdefer testing.allocator.destroy(st);
+            st.* = .{ .at = at, .own = @splat(0) };
+            const w = try pool.gpa.create(hooks.PagedState);
+            errdefer pool.gpa.destroy(w);
+            w.* = .{ .saved = st, .pages = try hooks.holdBlob(pool.gpa, pool, at / 256) };
+            return w;
+        }
+        fn drop(ptr: *anyopaque, saved: pc.Saved) void {
+            const pool = &of(ptr).pool;
+            const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
+            snap_drop(ptr, w.saved);
+            hooks.dropBlob(pool.gpa, pool, &w.pages);
+            pool.gpa.destroy(w);
+        }
+    };
+};
+
+test "TF_KV_SHARE's disk tier: a state the tree evicts is written, its pages go, and a lookup reads it back byte for byte" {
+    const a = testing.allocator;
+    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
+    defer f.pool.deinit();
+    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    const p = f.prompts.?;
+    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*tk, i| tk.* = @intCast(1000 + i);
+    // a stream's two pages of rows, kept at 512 (a state of 16 bytes beside them)
+    var lease: kv.Lease = .{};
+    try f.pool.promise(&lease, 2);
+    try f.pool.cover(&lease, 2, null);
+    for (lease.ids.items, 0..) |id, k| for (&f.mem[id], 0..) |*b, i| {
+        b.* = @truncate(i * 31 + k * 5 + 3);
+    };
+    const before = f.mem;
+    const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
+    var path: [2]u32 = undefined;
+    var owner: u8 = 0;
+    try testing.expectEqual(@as(usize, 2), p.keep(.of(&prompt), 512, &owner, lease.ids.items, &path));
+    f.pool.finish(&lease);
+    var want: [16]u8 = undefined;
+    for (&want, 0..) |*b, i| b.* = @intCast(i * 7 + 512 % 251);
+    // evicted: written first, then its pages back to the pool and its snapshot gone
+    try testing.expect(x.store.tree.evictLeaf());
+    try testing.expectEqual(@as(usize, 1), x.disk.?.states.items.len);
+    try testing.expectEqual(@as(usize, 8), f.pool.available());
+    for (ids) |id| @memset(&f.mem[id], 0xee); // the freed pages reused by someone else
+    // a later prompt reads it back into pages it holds, and resumes there with its rows and its own bytes as kept
+    var adopt: std.ArrayList(u32) = .empty;
+    defer adopt.deinit(a);
+    const plan = try p.begin(.of(&prompt), 520, &.{}, &owner, &adopt);
+    try testing.expectEqual(@as(u32, 512), plan.from);
+    try testing.expectEqual(@as(usize, 2), adopt.items.len);
+    try testing.expectEqualSlices(u8, &want, &f.restored.?.own);
+    for (adopt.items, ids) |id, old| try testing.expectEqualSlices(u8, &before[old], &f.mem[id]);
+    for (adopt.items) |id| f.pool.release(id);
+    p.free(plan.marks);
+    x.close();
+    try testing.expect(f.pool.idle() and f.pool.available() == 8);
 }

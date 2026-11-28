@@ -107,6 +107,16 @@ pub const Query = struct {
         return q;
     }
 };
+pub const Spill = tree_mod.Spill;
+
+/// TF_KV_SHARE's disk tier read back: a state reaching past `have` that pays to read, its rows in pages it holds.
+pub const Recall = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, prompt: []const u32, have: u32) ?Recalled,
+};
+
+/// A state read from disk: the family's snapshot, `at`, and the pages holding its rows (one hold each, `gpa`'s slice).
+pub const Recalled = struct { saved: Saved, at: u32, bytes: u64, pages: []u32 };
 /// A paged store's `keep`: whether the mark holds a state, and how many leading ids the stream swaps for the store's.
 pub const Kept = struct { held: bool, shared: usize };
 
@@ -124,6 +134,10 @@ pub const Store = struct {
     page_only: bool = false,
     /// Checkpoints inside a page (C4): any row on the request's schedule, the partial page a held copy.
     tails: bool = false,
+    /// The disk tier's reads, asked before a lookup settles for what RAM holds (null: none).
+    recall: ?Recall = null,
+    /// The disk tier those reads come from, which the host's read-ahead reads for queued requests too (null: none).
+    disk: ?*pc.rows.Rows = null,
 
     const SHARED_KEYS = 64;
 
@@ -229,6 +243,55 @@ pub const Store = struct {
         return if (end == null or tail.at() > end.?.at()) tail else end;
     }
 
+    /// Whether a state `kept`'s pass keeps at `at` would serve `prompt`: a cut it may resume, the same tokens through it
+    /// and its lookahead, and a token of `prompt` left to prefill (the prefix wait's test, as the copy store's).
+    pub fn wouldServe(s: *const Store, prompt: []const u32, kept: []const u32, at: u32) bool {
+        const n = @as(usize, at) + s.rules.lookahead;
+        if (!sched.usable(s.cuts(), Query.of(prompt), at) or at + s.past() > prompt.len or n > kept.len) return false;
+        return std.mem.eql(u32, prompt[0..n], kept[0..n]);
+    }
+
+    /// Whether the disk tier serves `q`: text with no salt, namespace or frame, keyed one word a row, on a store of
+    /// legacy snapshots over one page id a page (its states are written and matched by their tokens alone).
+    fn diskable(s: *const Store, q: Query) bool {
+        return s.legacy and !s.page_only and s.tree.per == 1 and sched.keyed(q) and q.images.len == 0 and q.salt == null and q.namespace == 0 and q.frame == 0;
+    }
+
+    /// The disk state a lookup of `prompt` would read back past `have` (null: none): the longest it repeats, at a page
+    /// edge, that reads faster than its tokens past `have` prefill when both rates are known.
+    pub fn diskChoice(s: *const Store, q: Query, have_at: u32) ?usize {
+        const r = s.disk orelse return null;
+        if (!s.diskable(q)) return null;
+        const prompt = q.key;
+        var best: ?usize = null;
+        for (r.states.items, 0..) |*st, i| {
+            if (st.at <= have_at or st.at % s.rules.page != 0 or !r.matches(st, prompt, &.{}, &.{})) continue;
+            if (best != null and st.at <= r.states.items[best.?].at) continue;
+            if (r.prefill_rate > 0 and r.read_rate > 0 and @as(f64, @floatFromInt(st.own +| st.rows)) / r.read_rate >= @as(f64, @floatFromInt(st.at - have_at)) / r.prefill_rate) continue;
+            best = i;
+        }
+        return best;
+    }
+
+    /// The position a lookup of `q` would resume at now (0: none).
+    pub fn have(s: *const Store, q: Query) u32 {
+        return if (s.find(q)) |f| f.at() else 0;
+    }
+
+    /// The marks `begin` would plan for `prompt` now (a new slice in `a`), with no restore, count or eviction: what the
+    /// host's prefix wait expects a fill to keep before the backend's own pass begins.
+    pub fn plannedMarks(s: *const Store, a: Allocator, q: Query, history_len: u32, shared: []const u32) ![]const u32 {
+        if (!s.on() or !sched.keyed(q)) return a.alloc(u32, 0);
+        const found = s.find(q);
+        const all = try s.marks(a, q, if (found) |f| f.at() else 0, history_len, shared, if (found) |f| f.entry().last else &.{});
+        var n: usize = 0;
+        for (all) |m| if (m / s.rules.page * s.per() + s.tailIds(m) <= s.limits.pages) { // as `fitting` keeps them, less parts
+            @constCast(all)[n] = m;
+            n += 1;
+        };
+        return a.realloc(@constCast(all), n);
+    }
+
     /// Restores the longest state `prompt` resumes into `owner`, its pages into `adopt` (held once more); plans marks.
     pub fn begin(s: *Store, a: Allocator, q: Query, history_len: u32, shared: []const u32, owner: ?*anyopaque, adopt: *std.ArrayList(u32)) !Plan {
         const prompt = q.key;
@@ -239,7 +302,7 @@ pub const Store = struct {
             return .{ .marks = try a.alloc(u32, 0) };
         }
         if (s.page_only) return s.beginPages(a, q, history_len, shared, adopt);
-        const found = s.find(q);
+        const found = s.fromDisk(q, s.find(q));
         if (found == null) s.tree.counts.misses += 1;
         const resume_at: u32 = if (found) |f| f.at() else 0;
         const planned = try s.marks(a, q, resume_at, history_len, shared, if (found) |f| f.entry().last else &.{});
@@ -331,6 +394,40 @@ pub const Store = struct {
         const h = s.decl.hooks.?;
         h.vtable.fence(h.ptr, owner); // the stream's copies out of the sources complete first
         for (copies) |c| s.tree.pages.vtable.release(s.tree.pages.ptr, c.src);
+    }
+
+    /// The disk tier's state for `q` past `ram`, made a node of the tree; else `ram`.
+    fn fromDisk(s: *Store, q: Query, ram: ?Found) ?Found {
+        const r = s.recall orelse return ram;
+        if (!s.diskable(q)) return ram;
+        const got = r.call(r.ctx, q.key, if (ram) |f| f.at() else 0) orelse return ram;
+        const t = &s.tree;
+        defer {
+            for (got.pages) |id| t.pages.vtable.release(t.pages.ptr, id); // the tree holds what it took
+            t.gpa.free(got.pages);
+        }
+        const n = s.held(q, got, if (ram) |f| f.node else null) catch |err| {
+            t.family.vtable.drop(t.family.ptr, got.saved);
+            note("keeping {d} tokens read from disk failed ({s}); prefilling them", .{ got.at, @errorName(err) });
+            return ram;
+        };
+        return .{ .node = n };
+    }
+
+    /// `got` put in the tree as `q`'s state at `got.at`: its pages where the tree holds none, a room made first (never
+    /// at `ram`, which a failed read still resumes).
+    fn held(s: *Store, q: Query, got: Recalled, ram: ?*Node) !*Node {
+        const t = &s.tree;
+        while (t.snaps + 1 > s.limits.snaps) t.evictAt(evict_mod.victim(t, keyOf(q, q.key.len), ram) orelse return error.NoRoom);
+        const path = try t.gpa.alloc(u32, got.pages.len);
+        defer t.gpa.free(path);
+        const last = try t.gpa.dupe(u32, q.key);
+        errdefer t.gpa.free(last);
+        const n = try t.insert(keyOf(q, got.at + s.rules.lookahead), got.pages, path);
+        if (n.entry != null) return error.KeptAlready;
+        n.entry = .{ .saved = got.saved, .bytes = got.bytes, .born = @intCast(q.key.len), .used = t.clock, .last = last, .shared = false };
+        t.snaps += 1;
+        return n;
     }
 
     /// A restored state: it is now the prompt's (a failed restore drops it).

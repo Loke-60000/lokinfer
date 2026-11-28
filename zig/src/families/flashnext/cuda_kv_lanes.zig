@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const kv = @import("core").kv_pool;
+const kp = @import("core").kv_prompts;
 const prompt = @import("cuda_prompt.zig");
 const pages = @import("cuda_pages.zig");
 const mtp = @import("cuda_mtp.zig");
@@ -28,6 +29,13 @@ pub fn pagingOf(v: ?[]const u8) !usize {
 /// TF_FLASHNEXT_KV_PAGES_ALL=1: every stream on pages, none on its own contiguous caches (checks).
 pub fn pagedOnly() bool {
     const v = @import("core").profile.get(.TF_FLASHNEXT_KV_PAGES_ALL) orelse return false;
+    return std.mem.eql(u8, v, "1");
+}
+
+/// TF_FLASHNEXT_ENGINE_PAGED=1: the engine's own stream a pool lane too, no window set aside for it, its bytes the
+/// pool's pages (Qwen's TF_QWEN_KV_PAGES_ALL); every stream on pages.
+pub fn enginePaged() bool {
+    const v = @import("core").profile.get(.TF_FLASHNEXT_ENGINE_PAGED) orelse return false;
     return std.mem.eql(u8, v, "1");
 }
 
@@ -61,6 +69,13 @@ pub fn layout(format: Format, capacity: usize, tokens: usize, head: ?Head, extra
     return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOf(format, tokens, head_kv) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = snap.bytesKv(0, .full, format, head_kv), .run_bytes = run };
 }
 
+/// TF_KV_SHARE: whether a lane's pass keeps states. A page holds the MTP head's rows beside the model's, so with the head
+/// loaded only a drafting lane keeps: one without drafts leaves the head's rows on its pages unwritten, and a drafting
+/// stream adopting those pages would draft from them. Any lane adopts.
+pub fn keepsStates(head: bool, drafting: bool) bool {
+    return !head or drafting;
+}
+
 /// Where a stream's caches came from: no pool, the one stream on its own caches beside a pool, or a pool lane.
 pub const From = enum { none, own, pool };
 
@@ -71,6 +86,8 @@ pub const State = struct {
     head: ?Head = null,
     paged_only: bool = false,
     own_busy: bool = false,
+    /// TF_KV_SHARE: the store keeping prompts as the pool's pages (native/cuda_prompt_pages.zig); every stream on pages.
+    prompts: ?kp.Prompts = null,
 
     pub fn choose(s: *const State) From {
         if (s.pool == null) return .none;
@@ -227,13 +244,8 @@ pub const Pool = struct {
 
     /// A free lane's cleared cache (a copy) with `cap` rows' pages and its run; LaneMemory: not now.
     pub fn open(p: *Pool, cap: usize) !prompt.Seq {
-        if (cap > p.capacity + windowRows()) return error.PromptTooLong;
-        const x = for (p.lanes) |*x| {
-            if (!x.used) break x;
-        } else return error.LaneMemory;
+        const x, const n = try p.idleLane(cap);
         const k = p.layout.runPages();
-        const n = p.layout.pages(cap);
-        if (n > mostPages(p.capacity, p.layout.page_tokens)) return error.PromptTooLong;
         try p.pool.promise(&x.lease, n + k);
         errdefer p.pool.finish(&x.lease);
         // the run first: pages fill from the bottom, runs from the top; a fragmented pool waits (LaneMemory)
@@ -241,15 +253,77 @@ pub const Pool = struct {
         errdefer p.pool.releaseRun(run, k);
         errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
         var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
-        try p.pool.cover(&x.lease, n, .{ .ctx = &up, .write = Upload.write });
+        try p.pool.cover(&x.lease, n, up.kvTable());
         x.seq.paged.?.ids = x.lease.ids.items;
+        try p.ready(x, run, cap);
+        return x.seq;
+    }
+
+    /// TF_KV_SHARE: a free lane's cleared cache (a copy) with its run alone, its states mapped for a kept state's
+    /// restore; `cover` adds its pages once the store says which it adopts. LaneMemory: not now.
+    pub fn openRun(p: *Pool, cap: usize) !prompt.Seq {
+        const x, _ = try p.idleLane(cap);
+        const k = p.layout.runPages();
+        try p.pool.promise(&x.lease, k);
+        errdefer p.pool.finish(&x.lease);
+        const run = p.pool.claimRun(&x.lease, k) orelse return error.LaneMemory;
+        errdefer p.pool.releaseRun(run, k);
+        errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
+        try p.ready(x, run, cap);
+        return x.seq;
+    }
+
+    /// TF_KV_SHARE: the pages of `seq`'s `cap` rows, the store's `adopt` first (held for it, released on a failure) and
+    /// only the rest promised; `seq`'s table ids refreshed. The lane's `close` gives them back.
+    pub fn cover(p: *Pool, seq: *prompt.Seq, cap: usize, adopt: []const u32) !void {
+        const x = p.laneOf(seq) orelse {
+            for (adopt) |id| p.pool.release(id);
+            return error.UnknownStream;
+        };
+        const n = p.layout.pages(cap);
+        if (adopt.len > n) {
+            for (adopt) |id| p.pool.release(id);
+            return error.PromptTooLong;
+        }
+        p.pool.promise(&x.lease, n - adopt.len) catch |e| {
+            for (adopt) |id| p.pool.release(id);
+            return e;
+        };
+        try p.pool.adopt(&x.lease, adopt); // releases them again if it fails
+        var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
+        if (adopt.len > 0) try Upload.write(&up, x.lease.ids.items, 0);
+        try p.pool.cover(&x.lease, n, up.kvTable());
+        x.seq.paged.?.ids = x.lease.ids.items;
+        seq.paged.?.ids = x.lease.ids.items;
+    }
+
+    /// TF_KV_SHARE: at mark `at` the store takes `seq`'s pages below it and its state; pages it held already replace
+    /// the lane's (the same tokens' rows). True: the store holds every page below `at`.
+    pub fn keep(p: *Pool, prompts: kp.Prompts, seq: *const prompt.Seq, q: kp.Query, at: usize, owner: *anyopaque) !bool {
+        const x = p.laneOf(seq) orelse return error.UnknownStream;
+        var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
+        return prompts.keepPages(p.gpa, &p.pool, &x.lease, q, at, owner, p.layout.page_tokens, up.kvTable());
+    }
+
+    /// A free lane and the pages `cap` rows take; PromptTooLong past the window, LaneMemory with every lane busy.
+    fn idleLane(p: *Pool, cap: usize) !struct { *Lane, usize } {
+        if (cap > p.capacity + windowRows()) return error.PromptTooLong;
+        const x = for (p.lanes) |*x| {
+            if (!x.used) break x;
+        } else return error.LaneMemory;
+        const n = p.layout.pages(cap);
+        if (n > mostPages(p.capacity, p.layout.page_tokens)) return error.PromptTooLong;
+        return .{ x, n };
+    }
+
+    /// The lane's states mapped from run `run` and cleared for `cap` rows; the lane is taken.
+    fn ready(p: *Pool, x: *Lane, run: u32, cap: usize) !void {
         x.run = run;
         try p.mapStates(&x.seq);
         try p.e.clearSeq(&x.seq, cap);
         // a new generation each open: every lane's caches share the arena's address, so the graph keys need it
         x.seq.gen = @import("cuda_window_graph.zig").nextGen();
         x.used = true;
-        return x.seq;
     }
 
     fn runBase(p: *const Pool, x: *const Lane) u64 {
@@ -324,6 +398,10 @@ pub const Pool = struct {
     const Upload = struct {
         p: *Pool,
         table: cuda.DeviceBuffer,
+
+        fn kvTable(u: *Upload) kv.Table {
+            return .{ .ctx = u, .write = write };
+        }
 
         fn write(ctx: *anyopaque, ids: []const u32, from: usize) anyerror!void {
             const u: *Upload = @ptrCast(@alignCast(ctx));
@@ -442,4 +520,5 @@ test {
     _ = @import("cuda_kv_init_test.zig");
     _ = @import("cuda_kv_lifetime_test.zig");
     _ = @import("cuda_kv_arena.zig");
+    _ = @import("cuda_kv_share_test.zig");
 }

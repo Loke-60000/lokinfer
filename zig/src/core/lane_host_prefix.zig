@@ -38,27 +38,72 @@ pub fn waiting(job: *const Job) bool {
 /// Whether `job`, picked for a lane, waits instead: a cut its lookup would resume, or its own whole fill (lock held).
 pub fn waits(h: *LaneHost, job: *Job) bool {
     if (job.prefix.waited or h.prefix.ns <= 0 or !h.core.fills()) return false; // a request waits once: no cycle
-    const store = h.cache orelse return false;
+    if (!keyed(job.request)) return false;
+    if (h.cache) |store| {
+        const previous_salt = store.salt;
+        store.salt = job.request.cacheSalt();
+        defer store.salt = previous_salt;
+        return pick(h, job, Copies{ .h = h, .store = store });
+    }
+    if (h.shared) |store| return pick(h, job, Pages{ .store = store });
+    return false;
+}
+
+/// The host's copy store: a job's marks are its lookup's.
+const Copies = struct {
+    h: *LaneHost,
+    store: *@import("prompt_cache.zig").Store,
+
+    fn have(c: Copies, r: *const api.Request) u32 {
+        return if (c.store.find(r.cacheKey(), r.chunks, c.h.spans(r))) |e| e.at else 0;
+    }
+    fn gap(c: Copies) u32 {
+        return c.store.rules.min_gap;
+    }
+    fn serves(c: Copies, r: *const api.Request, l: *const Job, at: u32) bool {
+        return c.store.wouldServe(r.cacheKey(), r.chunks, c.h.spans(r), l.request.cacheKey(), c.h.spans(l.request), at);
+    }
+    /// A whole-fill join resumes the leader's kept state: only when the store keeps any.
+    fn joins(c: Copies) bool {
+        return c.store.most != 0;
+    }
+};
+
+/// TF_KV_SHARE's store over the family's pages: a fill's marks are the plan the store gave at its admission.
+const Pages = struct {
+    store: *@import("prompt_radix.zig").Store,
+
+    fn have(p: Pages, r: *const api.Request) u32 {
+        return p.store.have(.salted(r.cacheKey(), r.cacheSalt()));
+    }
+    fn gap(p: Pages) u32 {
+        return p.store.rules.min_gap;
+    }
+    fn serves(p: Pages, r: *const api.Request, l: *const Job, at: u32) bool {
+        return p.store.wouldServe(r.cacheKey(), l.request.cacheKey(), at);
+    }
+    /// The whole-fill join is the copy store's: a fill here keeps its plan's marks only.
+    fn joins(_: Pages) bool {
+        return false;
+    }
+};
+
+/// The fill whose furthest cut `store` (Copies or Pages) says would serve `job` past what it holds, waited for.
+fn pick(h: *LaneHost, job: *Job, store: anytype) bool {
     const r = job.request;
-    if (!keyed(r)) return false;
     const spans = h.spans(r);
-    const previous_salt = store.salt;
-    store.salt = r.cacheSalt();
-    defer store.salt = previous_salt;
-    const have: u32 = if (store.find(r.cacheKey(), r.chunks, spans)) |e| e.at else 0;
-    const least = have +| @max(store.rules.min_gap, 1); // a cut this far past what is kept already
+    const least = store.have(r) +| @max(store.gap(), 1); // a cut this far past what is kept already
     var best: Waiting = .{};
     for (h.filling.items) |l| { // admitted fills never wait, so the oldest always runs
         if (!l.started or l.prefilled != null or l.request.background or !keyed(l.request) or l.request.cacheSalt() != r.cacheSalt()) continue;
         // a single-flight join: the leader's prompt is the waiter's own; armed only when its fill keeps anything
-        if (joinable(h, r, spans, l) and room(h, job, l) and l.marks.len > 0 and store.most != 0) {
+        if (store.joins() and joinable(h, r, spans, l) and room(h, job, l) and l.marks.len > 0) {
             best = .{ .leader = l, .id = l.id, .whole = true };
             break; // filling order: the oldest leader
         }
         for (l.marks) |at| {
             if (at <= l.reached or at < least or at <= best.at) continue;
-            if (store.wouldServe(r.cacheKey(), r.chunks, spans, l.request.cacheKey(), h.spans(l.request), at))
-                best = .{ .leader = l, .id = l.id, .at = at };
+            if (store.serves(r, l, at)) best = .{ .leader = l, .id = l.id, .at = at };
         }
     }
     if (best.leader == null) return false;

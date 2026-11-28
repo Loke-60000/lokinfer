@@ -611,3 +611,33 @@ test "kv pages: LFM2-MoE keeps prompts without snapshot slots: its default cache
     try std.testing.expectEqualStrings(want, (try text(lfm, arena.allocator(), 1 << 30, null, null, false, false, 32768, k, null))[1]);
     try std.testing.expectEqualStrings(want[0 .. want.len - ", reserved at load".len], (try text(struct {}, arena.allocator(), 1 << 30, null, null, false, false, 32768, k, null))[1]);
 }
+
+test "TF_FLASHNEXT_ENGINE_PAGED: the engine's own window, set aside beside the pool, becomes the pool's pages" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var problem: []const u8 = "";
+    const F = struct {
+        pub const window_rows: u32 = 16;
+    };
+    // Flash Next at fp8 with the bf16 head: 15.81 KiB a token on 256-row pages, a 387 MiB state run, a 110 MiB slot
+    const mib: u64 = 1 << 20;
+    const l: kv_pool.Layout = .{ .fixed_bytes = 4 << 10, .token_bytes = 16_192, .page_tokens = 256, .snap_bytes = 110 * mib, .run_bytes = 387 * mib };
+    const window: u64 = 262_144;
+    const own = 4220 * mib; // the engine's own window as its sequence takes it (4.12 GiB)
+    const o: api.Open = .{ .dir = "", .model_type = "qwen4_exp", .lanes = 15, .prompt_cache_gib = 1 };
+    const room: u64 = 13 << 30;
+    const windowed = served(l, 0, own, own, room); // today: the window paid first, beside the pool
+    const engine = served(l, 1, own, own, room); // ENGINE_PAGED: nothing paid first
+    try std.testing.expectEqual(room - own, windowed.room);
+    try std.testing.expectEqual(room, engine.room);
+    const before = (try plan(F, a, windowed.layout.?, windowed.room, o, window, &problem, false, false, 0, null)).?;
+    const after = (try plan(F, a, engine.layout.?, engine.room, o, window, &problem, false, true, 0, null)).?;
+    try std.testing.expectEqual(before.lanes, after.lanes);
+    try std.testing.expectEqual(before.copied + before.snaps * l.snap_bytes, after.copied + after.snaps * l.snap_bytes); // the asked cache, as before
+    // the window's bytes as pages, whole pages of them (its tail under a page stays with the plan's rounding)
+    try std.testing.expect(after.pages >= before.pages + own / l.pageBytes());
+    try std.testing.expect(after.pages <= before.pages + own / l.pageBytes() + 1);
+    const shown = (try text(F, a, own, l, after, true, false, window, .{ .snaps = 0, .copied = 1 << 30, .snap_bytes = 0 }, "fp8"))[0];
+    try std.testing.expect(std.mem.startsWith(u8, shown, "the engine's own and 14 more taking "));
+}
