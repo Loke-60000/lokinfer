@@ -7,6 +7,9 @@ keeps its full context, so a busy server is slower per request but keeps serving
 
 The feature is off by default. `TENSORFOLD_PREEMPT_TURN=<tokens>` turns it on and sets the length of a turn. `0` or
 unset keeps the behaviour described in the next section. It has an effect only on a backend that can park a stream.
+On Flash Next a park needs the shared prompt pages (`TF_KV_SHARE`), the disk tier (`--spill-gib` or
+`--learn-conversations`) and its writer thread (`TENSORFOLD_ROWS_ASYNC=1`). Without them every park is refused, and
+requests wait as they do without the feature.
 
 ## How requests wait without it
 
@@ -73,10 +76,13 @@ A record keeps the decoded rows exactly as decoding wrote them. Nothing is compu
 ### Shared prompt pages
 
 A reply often starts from a prompt prefix that the prompt store keeps on shared pages, for example a system prompt and
-tool list that many agents share. A parked reply keeps its hold on those pages. They stay in the pool, shared as
-before, and cost the pool nothing extra. Only the private tail moves to disk. The private tail is the rest of the
-prompt, the reply's rows and the recurrent state. When the reply comes back, the shared pages are mapped again and
-only the private tail is read.
+tool list that many agents share. The prefix's blocks are named by their tokens, so the first park of any agent
+writes them and every later park of every agent finds them on disk. While a reply is parked, the store keeps its
+own copy of the prefix in the pool as before.
+
+When a reply comes back today, it reads its whole record, the prefix too, into pages of its own. That costs one
+extra read of the prefix and one private copy of it in the pool for the rest of that reply. Adopting the store's
+pages for the prefix and reading only the private tail is the next step.
 
 ### Sealing
 
@@ -85,17 +91,21 @@ A record that fails its check is not used. Its request ends with an error and no
 
 ### Write budget
 
-Parks do not count against `--learn-daily-gib`. They have their own daily allowance instead, for these reasons:
+Parks do not count against `--learn-daily-gib`. They have their own daily allowance instead,
+`TENSORFOLD_PREEMPT_DAILY_GIB` (default 1024 GiB), for these reasons:
 
 - Learning writes are speculative. A kept prompt state may never be read again. A park record is always read back
   unless its request is cancelled, and each write keeps a request moving.
 - One shared budget would let a busy hour of parking stop learning for the rest of the day, or let learning stop
   parking. The two features must not starve each other.
 - The SSD still needs a limit. A 4 TB drive rated for about 2,400 TB written over five years can take about 1.3 TB a
-  day. The proposed default for parks is 1 TiB a day. Together with the learning default of 32 GiB, the total stays
-  under that rating.
+  day. The default for parks is 1 TiB a day. Together with the learning default of 32 GiB, the total stays under that
+  rating.
 
-Records are deleted when their reply comes back for the last time or ends. They take space only while replies wait.
+The cap of the disk tier (`--learn-gib`) never evicts a park record, and a record pins the block files it names.
+A reply keeps the record it came back from until its next park is written, so blocks that did not change are not
+written again. Records are deleted when their reply ends, and at the server's stop. A record that a crash left
+behind is deleted by the next start. They take space only while replies wait.
 At 30 parked agents with long chats, that is about 12 GB. A park is refused when the free space would go under
 `--learn-min-free-gib`.
 
@@ -106,10 +116,11 @@ feature. The server tries to park again after 10 seconds. Each refusal writes on
 
 ## Coming back
 
-Parked replies come back in the order they parked, interleaved with new requests by arrival time. The record of the
-next reply in line is read into memory while the others decode. When a lane and room free up, the copy back into the
-pool waits for memory only, not for the disk. If the read is not in yet, the lane waits for it and no later request
-takes it.
+Parked replies come back in the order they parked, interleaved with new requests by arrival time. A reply can come
+back only once its record is written. When it is next in line, its record is read into memory on the I/O thread
+while the others decode, and the copy back into the pool then waits for memory only, not for the disk. If the read is
+not in yet, the lane waits for it and no later request takes it. While a park's pages are still being copied out, no
+other reply parks: those pages come back within a few rounds and the waiting request takes them.
 
 ## Why the tokens stay the same
 
@@ -134,33 +145,38 @@ takes it.
 ## On the GPU (Flash Next)
 
 A Flash Next stream holds a lane, a page table, its pages in the pool, and one contiguous run of pages for its
-recurrent states and drafting buffers. A park and a return do the following.
+recurrent states and drafting buffers.
 
-**Park**, between two rounds, with no step in flight for the stream:
+**Park**, between two rounds:
 
-1. Split the stream's pages into shared pages (the prompt store also holds them) and private pages.
-2. Copy the private pages that hold full blocks not yet on disk, the partly filled last page and the whole run to a
-   staging buffer, on a copy stream. The copy waits on an event recorded after the stream's last forward pass.
-3. Free the lane and the private pages only after the copy's event has completed. The pool already keeps pages that
-   a stream gave back until their readers are done, and the same mechanism covers this.
-4. A writer thread writes the staged bytes as block files and the record's own file, sealed when a key is set. It
-   reports done or refused. On a refusal before the pages are freed, the stream stays where it was.
+1. If a drafted window is still open, the park waits for the next round.
+2. The pending DeltaNet rows go into the states.
+3. The run's states are copied into a snapshot on the device. The attention rows, the drafting head's among them,
+   stay on the stream's pages.
+4. The park record takes the snapshot and holds the pages that hold the stream's rows. The lane and its run close
+   at once.
+5. Between rounds, the disk tier's writer copies the record out a block or 16 MiB at a time and writes, seals and
+   syncs it on its thread. Each page goes back to the pool once it is copied out.
 
 **Return:**
 
-1. Read the record into staging ahead of time, while the reply waits in line.
-2. Open a lane with its run and pages for the full promise, adopting the shared pages the reply still holds.
-3. Copy the staged rows into the private pages and the run, on the copy stream, then upload the page table.
-4. Before the stream's next forward pass, make the compute stream wait on the copy's event. The lane opens as a new
-   stream's lane does, so graphs captured for the old lane are not used again.
+1. The record is read into memory ahead of time, then into new pages the record holds.
+2. A lane opens with its run, adopts those pages and takes pages for the rest of its full promise.
+3. The snapshot is restored into the run. The drafting head's entries are set back, without drafts held.
 
-On the GB10 the device and the host share one memory, so the staging copy is a memory copy, not a PCIe transfer.
-The time that counts is the SSD time, and it overlaps with the other streams' decoding.
+The snapshot copy runs on the compute stream. It moves about 110 MiB inside device memory, well under a
+millisecond. The slow part, the copy to the host and the disk write, runs between rounds and on the writer thread.
+On the GB10 the device and the host share one memory, so that copy is a memory copy, not a PCIe transfer.
 
 ## Status
 
-The scheduler is built and tested on the host with a fake backend. Those tests check that more requests than fit all
-finish with replies identical to running alone, that no request starves, and that a park writes only new rows.
-They also cover a refused park, a slow read and a cancel while parked. The Flash Next copy and the disk writer
-described above are not built yet, and neither is the separate daily allowance. Until they are, the setting has no
-effect on Flash Next.
+The scheduler, the park record and the Flash Next park and return are built. Host tests cover these cases:
+
+- more requests than fit all finish, each reply identical to running alone, with lanes or pool room as the limit;
+- no request starves, and status counts parked requests apart from running ones;
+- a park writes only blocks that are new, and its record is never a lookup's or the cap's;
+- a refused park, a spent allowance, a slow read and a cancel while parked.
+
+A check on a real GPU parks a pool lane through its disk image and returns it with every byte the same. A full
+Flash Next run with the model loaded is the next test. It must also confirm the last condition in the exactness
+argument above. Images, two ranks and the shared prefix's pages on return are not covered yet.
