@@ -237,6 +237,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_P2P_PROBE` | release, tool, test | logs |
 | `TENSORFOLD_PARALLEL` | release, tool | other |
 | `TENSORFOLD_PHASE_METRICS` | release, tool, test | other |
+| `TENSORFOLD_PREEMPT_DAILY_GIB` | release, tool, test | other |
 | `TENSORFOLD_PREEMPT_TURN` | release, tool, test | writes-content |
 | `TENSORFOLD_PREFILL_BUDGET` | release, tool, test | other |
 | `TENSORFOLD_PREFILL_ORDER` | release, tool, test | other |

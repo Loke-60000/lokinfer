@@ -62,6 +62,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TENSORFOLD_PARALLEL", .scope = .common, .kind = .parallel, .trim = " \t", .min = 1, .max = 4096, .forms = "a whole number from 1 to 4096, or auto (up to 8 lanes; the --parallel flag wins when present)" },
     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .scope = .common, .kind = .percent, .trim = " \t", .forms = "a whole percentage from 0 to 100" },
     .{ .name = "TENSORFOLD_PREFIX_WAIT_MS", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "whole milliseconds from 0 to 4294967295 (0 disables waiting)" },
+    .{ .name = "TENSORFOLD_PREEMPT_DAILY_GIB", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .max = 1 << 24, .forms = "whole GiB from 0 to 16777216 that park records may write a day (default 1024; 0 refuses every park)" },
     .{ .name = "TENSORFOLD_PREEMPT_TURN", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .max = 65536, .forms = "a turn in whole tokens from 0 to 65536 (0 or unset: off)" },
     .{ .name = "TENSORFOLD_PRIORITY_AGE_MS", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "whole milliseconds from 0 to 4294967295 (0 keeps foreground-first FIFO)" },
     .{ .name = "TENSORFOLD_RESTORE_PREFETCH", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "a whole unsigned 64-bit read count (0 disables reading ahead; capped at 65536)" },

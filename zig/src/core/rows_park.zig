@@ -17,9 +17,10 @@ pub const Phase = enum { writing, ready, failed };
 
 pub const Record = struct { phase: Phase = .writing, state: ?rows_store.State = null, failure: ?anyerror = null };
 
-/// Park records' bytes a day: 1 TiB.
+/// TENSORFOLD_PREEMPT_DAILY_GIB in bytes; unset is 1 TiB a day, 0 refuses every park.
 pub fn dailyFromEnv() u64 {
-    return default_gib << 30;
+    const gib = @import("sys").environment.read(u64, "TENSORFOLD_PREEMPT_DAILY_GIB", default_gib) catch default_gib;
+    return std.math.mul(u64, gib, 1 << 30) catch std.math.maxInt(u64);
 }
 
 pub const default_gib = 1024;

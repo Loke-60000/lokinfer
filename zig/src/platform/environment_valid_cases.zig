@@ -36,6 +36,8 @@ pub const valid = [_]Case{
     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .raw = "\t100 ", .n = 100 },
     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .raw = "0", .n = 0 },
     .{ .name = "TENSORFOLD_PREFIX_WAIT_MS", .raw = "\t4294967295 ", .n = std.math.maxInt(u32) },
+    .{ .name = "TENSORFOLD_PREEMPT_DAILY_GIB", .raw = "0", .n = 0 },
+    .{ .name = "TENSORFOLD_PREEMPT_DAILY_GIB", .raw = " 1024\t", .n = 1024 },
     .{ .name = "TENSORFOLD_PREEMPT_TURN", .raw = "0", .n = 0 },
     .{ .name = "TENSORFOLD_PREEMPT_TURN", .raw = " 1024\t", .n = 1024 },
     .{ .name = "TENSORFOLD_PREEMPT_TURN", .raw = "65536", .n = 65536 },
