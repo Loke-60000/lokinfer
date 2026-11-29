@@ -1401,7 +1401,7 @@ cells, drafted/plain, cached/fresh and concurrent/solo checks. See [request seed
 at scrape time (the scrape is not one atomic snapshot), and a family the server cannot count honestly is left
 out of the text rather than reported at a permanent zero.
 
-The scrape carries `requests_running`, `requests_waiting`, `prompt_tokens_total`, `generation_tokens_total`,
+The scrape carries `requests_running`, `requests_waiting`, `requests_parked_turns` (requests whose decoding parked on disk until their next turn, counted in neither of the two before it), `prompt_tokens_total`, `generation_tokens_total`,
 `generation_tokens_running`, `kv_cache_usage_ratio` (one `pool` label per live stream cache), `mtp_drafted_total` and `mtp_accepted_total`
 (draft tokens verified and kept on finished requests; the engines keep one draft counter, so copies and chain
 drafts share it), `kept_tool_calls_unoffered_total` and `kept_tool_calls_malformed_total` (tool-call envelopes kept as

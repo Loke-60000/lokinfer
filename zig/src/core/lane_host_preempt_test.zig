@@ -312,3 +312,30 @@ test "turns: a request cancelled while parked ends cancelled, its record dropped
         try std.testing.expectEqualSlices(u32, x.items, r.tokens.items);
     };
 }
+
+test "turns: status counts a parked request as parked, not running, and every request in one count" {
+    var readers: [3]Reader = @splat(.{});
+    defer for (&readers) |*r| r.tokens.deinit(gpa);
+    var prompts: [3][8]u32 = undefined;
+    var requests: [3]Request = undefined;
+    for (0..3) |i| {
+        prompts[i] = prompt(i);
+        requests[i] = .{ .prompt = &prompts[i], .max_tokens = 600 };
+    }
+    var rig: Rig = undefined;
+    try rig.init(.{ .lanes = 1, .turn = 16 });
+    defer rig.deinit();
+    const e = rig.host.engine();
+    for (0..3) |i| try e.submit(@intCast(i + 1), &requests[i], .{ .ctx = &readers[i], .event = Reader.event });
+    var saw_parked = false;
+    var buf: [64]u32 = undefined;
+    while (readers[0].finished() == null or readers[1].finished() == null or readers[2].finished() == null) {
+        var s: api.Status = .{};
+        e.status(&s, &buf);
+        try std.testing.expect(s.running <= 1); // one lane: a parked request never counts as running
+        try std.testing.expect(s.running + s.waiting + s.parked_turns <= 3);
+        saw_parked = saw_parked or s.parked_turns > 0;
+        std.Io.sleep(io, .fromMicroseconds(200), .awake) catch {};
+    }
+    try std.testing.expect(saw_parked);
+}

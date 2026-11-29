@@ -15,6 +15,8 @@ pub const Mode = enum { window, paged, mixed };
 pub const Requests = struct {
     running: u32 = 0,
     waiting: u32 = 0,
+    /// Requests parked on disk until their next turn (TENSORFOLD_PREEMPT_TURN): in neither count above.
+    parked_turns: u32 = 0,
     waiting_prompt_tokens: u64 = 0,
     /// Prompt tokens left in the passes filling now: 0 when none fills, null when one fills without progress.
     filling_left: ?u64 = 0,

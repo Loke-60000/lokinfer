@@ -31,6 +31,8 @@ pub const Status = struct {
     /// Requests in prefill or decode, and those waiting for a lane.
     running: u32 = 0,
     waiting: u32 = 0,
+    /// Requests whose decoding parked on disk until their next turn (TENSORFOLD_PREEMPT_TURN): in neither count above.
+    parked_turns: u32 = 0,
     decode_tokens_per_second: f64 = 0,
     prefill_tokens_per_second: f64 = 0,
     /// Requests that gave a lane up to a later one; null when the engine does not count them.

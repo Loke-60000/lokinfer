@@ -191,7 +191,7 @@ pub fn poolChanged(h: *LaneHost, census: ledger.Pool) void {
 fn capacity(h: *const LaneHost) ?ledger.Capacity {
     const c = h.capacity orelse return null;
     const lanes: usize = @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes);
-    return .{ .mode = c.mode, .lanes_free = @intCast(lanes -| h.admitted.items.len) };
+    return .{ .mode = c.mode, .lanes_free = @intCast(lanes -| @import("lane_host_preempt.zig").running(h)) };
 }
 
 /// A request the host took ends failed for `why`; the caller does not hold the host mutex.
@@ -231,8 +231,9 @@ fn requests(h: *const LaneHost) ledger.Requests {
     }
     const left = filling(h);
     return .{
-        .running = @intCast(h.admitted.items.len),
+        .running = @intCast(@import("lane_host_preempt.zig").running(h)),
         .waiting = @intCast(h.queued.items.len),
+        .parked_turns = @intCast(h.turns.parked),
         .waiting_prompt_tokens = waiting_tokens,
         .filling_left = left,
         .fill_unknown = left == null,
