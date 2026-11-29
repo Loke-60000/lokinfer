@@ -13,6 +13,7 @@ const io = @import("rows_io.zig");
 const seal = @import("rows_seal.zig");
 const rows_store = @import("rows_store.zig");
 const Rows = rows_store.Rows;
+const park = @import("rows_park.zig");
 const Span = @import("cache_modes.zig").Span;
 
 /// Pieces copied out and not yet written, at most (their bytes bounded by the staging permit too).
@@ -32,6 +33,7 @@ pub const Handoff = struct {
     entry: *pc.Entry,
     release: Release,
     pages: []const u32 = &.{}, // the pool pages it holds until its release (a page store's), freed then if no one else holds them
+    park: ?u64 = null, // a parked stream's record (rows_park.zig), by its serial
 };
 
 /// Called once, on the engine thread, when nothing reads the state any more: its last piece copied out, or the write
@@ -204,7 +206,7 @@ pub fn open(r: *Rows) !void {
 /// `h` waits its turn; from now on its state is the writer's until its release.
 pub fn hand(r: *Rows, h: Handoff) void {
     const b = r.behind.?;
-    if (!@import("rows_write.zig").worth(r, h.entry)) return h.release.call(h.release.ctx, h.entry); // as an inline write
+    if (h.park == null and !@import("rows_write.zig").worth(r, h.entry)) return h.release.call(h.release.ctx, h.entry); // as an inline write
     b.waiting.append(r.gpa, h) catch {
         r.counts.skipped += 1;
         pc.note("imprint: {d} evicted tokens stay unwritten (OutOfMemory)", .{h.entry.at});
@@ -284,6 +286,21 @@ pub fn abort(r: *Rows) void {
     }
 }
 
+/// Park record `serial`'s write given up (its stream ended): waiting, it leaves unwritten; under way, the rest of it
+/// is not written and the writer drops its file.
+pub fn cancelPark(r: *Rows, serial: u64) void {
+    const b = r.behind orelse return;
+    for (b.waiting.items, 0..) |h, i| if (h.park == serial) {
+        _ = b.waiting.orderedRemove(i);
+        b.ended += 1;
+        h.release.call(h.release.ctx, h.entry);
+        return;
+    };
+    if (b.current) |c| if (c.job.park == serial and c.failure == null) {
+        c.failure = error.Cancelled;
+    };
+}
+
 /// The state's abort in the ring: the writer drops its file; nothing reads the state any more.
 fn end(b: *Behind, c: *Current) void {
     b.pipe.push(.{ .kind = .abort, .name = c.job.name });
@@ -317,7 +334,7 @@ pub fn wanted(r: *const Rows, n: chain.Stem) bool {
 /// `h` made the state being written: on disk already, or past budget, cap or floor, it is released unwritten.
 fn begin(r: *Rows, b: *Behind, h: Handoff) void {
     const e = h.entry;
-    const j = (sync.prepare(r, .{ .entry = e, .starts = &.{} }) catch |err| return refuse(r, b, h, err)) orelse {
+    const j = (sync.prepare(r, .{ .entry = e, .starts = &.{}, .park = h.park }) catch |err| return refuse(r, b, h, err)) orelse {
         b.ended += 1;
         h.release.call(h.release.ctx, e); // on disk already
         return;
@@ -349,6 +366,7 @@ fn failBegin(r: *Rows, b: *Behind, c: *Current, err: anyerror) void {
 
 fn refuse(r: *Rows, b: *Behind, h: Handoff, err: anyerror) void {
     b.ended += 1;
+    if (h.park) |serial| park.failed(r, serial, err);
     r.counts.skipped += 1;
     pc.note("imprint: {d} evicted tokens stay unwritten ({s})", .{ h.entry.at, @errorName(err) });
     h.release.call(h.release.ctx, h.entry);
@@ -433,7 +451,7 @@ fn reap(r: *Rows, b: *Behind) bool {
                 r.blocks.put(r.gpa, chain.stem(op.name), .{ .bytes = op.written }) catch |err| {
                     if (c.failure == null) c.failure = err;
                 };
-                r.spent(op.written);
+                if (c.job.park != null) park.spent(r, op.written) else r.spent(op.written);
                 c.job.blocks += 1;
             },
             .state => if (c.failure == null) publish(r, c, op.written) catch |err| {
@@ -450,6 +468,14 @@ fn publish(r: *Rows, c: *Current, bytes: u64) !void {
     const j = c.job;
     var s: rows_store.State = .{ .name = j.name, .at = c.at, .tokens = c.tokens, .spans = c.spans, .starts = j.starts, .own = bytes, .rows = 0, .used = 0, .shared = c.shared };
     for (j.wants) |w| s.rows += w.bytes;
+    if (j.park) |serial| { // its own list: no lookup offers it, no cap evicts it; its blocks pinned as any state's
+        try park.published(r, serial, s, j.wants);
+        park.spent(r, bytes);
+        c.tokens = &.{};
+        c.spans = &.{};
+        j.starts = &.{};
+        return;
+    }
     try r.states.append(r.gpa, s);
     r.spent(bytes);
     c.tokens = &.{};
@@ -463,6 +489,7 @@ fn publish(r: *Rows, c: *Current, bytes: u64) !void {
 }
 
 fn finish(r: *Rows, b: *Behind, c: *Current) void {
+    if (c.failure) |err| if (c.job.park) |serial| park.failed(r, serial, err);
     if (c.failure) |err| if (err != error.Cancelled) {
         r.counts.failed += 1;
         pc.note("imprint: writing {d} evicted tokens failed ({s}); they are not on disk", .{ c.at, @errorName(err) });

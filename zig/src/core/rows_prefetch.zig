@@ -182,8 +182,12 @@ pub const Prefetch = struct {
 
     /// Disk state `i` read ahead (engine thread), or joined if one reads it already; null past the bounds or off.
     pub fn start(f: *Prefetch, r: *const Rows, i: usize) ?Name {
+        return f.startOf(r, &r.states.items[i]);
+    }
+
+    /// State `s` (one of the store's, or a park record) read ahead, as `start`.
+    pub fn startOf(f: *Prefetch, r: *const Rows, s: *const rows_store.State) ?Name {
         if (!f.on()) return null;
-        const s = &r.states.items[i];
         f.lock();
         defer f.unlock();
         if (f.stopping) return null;

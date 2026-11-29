@@ -10,6 +10,7 @@ pub const write = @import("rows_write.zig");
 pub const read = @import("rows_read.zig");
 pub const seal = @import("rows_seal.zig");
 pub const behind = @import("rows_behind.zig");
+pub const park = @import("rows_park.zig");
 const dirs = @import("lanes").learned_dirs;
 const Admission = @import("lanes").learned_disk.Admission;
 const Allocator = std.mem.Allocator;
@@ -75,6 +76,7 @@ pub const Options = struct {
     min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
     key: ?seal.Key = null, // files sealed under this key (TENSORFOLD_ROWS_KEY_FILE's when null; neither: plain)
     compress: bool = false, // payloads packed before sealing (TENSORFOLD_ROWS_COMPRESS=1 sets it too)
+    park_daily: ?u64 = null, // park records' bytes a day (TENSORFOLD_PREEMPT_DAILY_GIB's when null)
 };
 
 /// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
@@ -141,6 +143,8 @@ pub const Rows = struct {
     behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
     compress: bool = false, // TENSORFOLD_ROWS_COMPRESS=1: every payload written packed (rows_pack.zig), then sealed
     rule: ?*const @import("prompt_returning.zig").Rule = null, // the copy store's TENSORFOLD_ROWS_RETURNING rule
+    parks: std.AutoHashMapUnmanaged(u64, park.Record) = .empty, // parked streams' records (rows_park.zig), by serial
+    park_daily: u64 = 0, // park records' bytes a day, apart from `daily`
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
@@ -175,12 +179,13 @@ pub const Rows = struct {
         const root = try gpa.dupe(u8, o.root);
         errdefer gpa.free(root);
         const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/{x:0>16}", .{ o.root, id }, 0);
-        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill, .key = key };
+        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill, .key = key, .park_daily = o.park_daily orelse park.dailyFromEnv() };
         return r;
     }
 
     pub fn deinit(r: *Rows) void {
         behind.close(r);
+        park.dropAll(r); // a record outlives no server: its stream ends with it
         write.stop(r, write.nowNs());
         if (r.fetch) |f| f.destroy();
         if (r.job) |j| write.abort(r, j);
@@ -196,7 +201,7 @@ pub const Rows = struct {
         r.gpa.destroy(r);
     }
 
-    fn freeState(gpa: Allocator, s: *State) void {
+    pub fn freeState(gpa: Allocator, s: *State) void {
         gpa.free(s.tokens);
         gpa.free(s.spans);
         gpa.free(s.starts);
@@ -407,9 +412,14 @@ pub const Rows = struct {
     const Day = struct { day: u64, bytes: u64 };
 
     fn written(r: *const Rows) Day {
+        return r.day("written");
+    }
+
+    /// Today's bytes in the day file `name` under the root (a day file of another day counts none).
+    pub fn day(r: *const Rows, comptime name: []const u8) Day {
         const today = dayNow();
         var buf: [1100]u8 = undefined;
-        const p = std.fmt.bufPrintSentinel(&buf, "{s}/written", .{r.root}, 0) catch return .{ .day = today, .bytes = std.math.maxInt(u64) };
+        const p = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ name, .{r.root}, 0) catch return .{ .day = today, .bytes = std.math.maxInt(u64) };
         const fd = platform.c.open(p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(platform.c.mode_t, 0));
         if (fd < 0) return .{ .day = today, .bytes = 0 };
         defer _ = platform.c.close(fd);
@@ -422,10 +432,15 @@ pub const Rows = struct {
     pub fn spent(r: *Rows, bytes: u64) void {
         r.counts.written += bytes;
         r.turn += bytes;
-        var d = r.written();
+        r.addDay("written", bytes);
+    }
+
+    /// `bytes` more today in the day file `name` under the root.
+    pub fn addDay(r: *const Rows, comptime name: []const u8, bytes: u64) void {
+        var d = r.day(name);
         d.bytes +|= bytes;
         var buf: [1100]u8 = undefined;
-        const p = std.fmt.bufPrintSentinel(&buf, "{s}/written", .{r.root}, 0) catch return;
+        const p = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ name, .{r.root}, 0) catch return;
         const fd = platform.c.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true }, @as(platform.c.mode_t, 0o600));
         if (fd < 0) return;
         defer _ = platform.c.close(fd);

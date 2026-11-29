@@ -7,6 +7,7 @@ const chain = @import("rows_chain.zig");
 const file = @import("rows_file.zig");
 const rows_store = @import("rows_store.zig");
 const Rows = rows_store.Rows;
+const park = @import("rows_park.zig");
 const Name = chain.Name;
 const Span = @import("cache_modes.zig").Span;
 
@@ -21,6 +22,7 @@ pub const Queued = struct {
     entry: *pc.Entry,
     starts: []u32,
     waited: bool = false, // the jobs in flight once left it no room, so losing its entry counts as a skipped save
+    park: ?u64 = null, // a parked stream's record (rows_park.zig), by its serial: its own name, allowance and no cap
 };
 
 /// A kept state being written: the blocks the disk lacks, then its own file a piece at a time.
@@ -39,6 +41,7 @@ pub const Job = struct {
     reserved: bool = false,
     blocks: u32 = 0, // blocks it wrote
     began: i128 = 0,
+    park: ?u64 = null, // Queued.park
 };
 
 /// A newly kept entry joins the queue (the RAM store calls this on every new keep), with the request's chunk starts.
@@ -150,12 +153,12 @@ pub fn prepare(r: *Rows, q: Queued) !?*Job {
     const gpa = r.gpa;
     errdefer gpa.free(q.starts);
     const e = q.entry;
-    const name = chain.state(r.keying, e.tokens, e.decode_spans, q.starts, e.at);
-    if (r.find(name)) |i| {
+    const name = if (q.park) |serial| park.name(r, serial) else chain.state(r.keying, e.tokens, e.decode_spans, q.starts, e.at);
+    if (q.park == null) if (r.find(name)) |i| {
         r.touch(i);
         gpa.free(q.starts);
         return null;
-    }
+    };
     if (r.img.whole) |whole| if (!whole(r.family.ptr, e.saved)) return error.NotWhole;
     const parts = try r.parts(gpa, e.at);
     errdefer gpa.free(parts);
@@ -166,7 +169,7 @@ pub fn prepare(r: *Rows, q: Queued) !?*Job {
     errdefer own.deinit(gpa);
     try image.ownRanges(parts, e.at, r.keying.block, &own, gpa);
     const j = try gpa.create(Job);
-    j.* = .{ .entry = e, .starts = q.starts, .name = name, .parts = parts, .wants = &.{}, .own = &.{}, .began = nowNs() };
+    j.* = .{ .entry = e, .starts = q.starts, .name = name, .parts = parts, .wants = &.{}, .own = &.{}, .began = nowNs(), .park = q.park };
     j.wants = wants.toOwnedSlice(gpa) catch |err| {
         gpa.destroy(j);
         return err;
@@ -186,8 +189,12 @@ pub fn admit(r: *Rows, j: *Job) !void {
         j.bytes += w.bytes;
     };
     j.bytes += image.total(j.own) + 4 * (3 + e.tokens.len + 2 * e.decode_spans.len + j.starts.len) + @sizeOf(file.Trailer);
-    if (!r.budget(j.bytes)) return error.DailyBudgetSpent;
-    if (!r.room(j.bytes)) return error.OverCap;
+    if (j.park != null) {
+        if (!park.allowed(r, j.bytes)) return error.ParkAllowanceSpent; // a record is never the cap's to evict either
+    } else {
+        if (!r.budget(j.bytes)) return error.DailyBudgetSpent;
+        if (!r.room(j.bytes)) return error.OverCap;
+    }
     switch (r.admission.reserve(r.dir, j.bytes)) {
         .ready => j.reserved = true,
         else => return error.UnderFreeDiskFloor,

@@ -14,8 +14,15 @@ const Name = chain.Name;
 
 /// Disk state `i` read into a new kept state of its family; a file that fails a check goes, with every state naming it.
 pub fn read(r: *Rows, i: usize) !pc.Saved {
+    const saved = try readState(r, &r.states.items[i]);
+    r.touch(i);
+    return saved;
+}
+
+/// State `st` (one of the store's, or a park record) read into a new kept state of its family.
+pub fn readState(r: *Rows, st: *const rows_store.State) !pc.Saved {
     const f = r.family.vtable;
-    const s = r.states.items[i];
+    const s = st.*;
     const t0 = write.nowNs();
     var plan = try prefetch.Plan.of(r, r.gpa, &s);
     defer plan.deinit(r.gpa);
@@ -32,7 +39,6 @@ pub fn read(r: *Rows, i: usize) !pc.Saved {
     noteReadLatency(r, ns);
     r.counts.read += bytes;
     r.counts.reads += 1;
-    r.touch(i);
     if (!@import("builtin").is_test) std.log.info("imprint: read {d} tokens from disk ({d} MiB in {d:.0} ms{s})", .{ s.at, bytes >> 20, @as(f64, @floatFromInt(ns)) / 1e6, if (ahead != null) ", read ahead" else "" });
     return saved;
 }

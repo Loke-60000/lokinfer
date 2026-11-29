@@ -32,4 +32,5 @@ test {
     _ = @import("rows_image_note_test.zig");
     _ = @import("rows_seal.zig");
     _ = @import("rows_seal_test.zig");
+    _ = @import("rows_park.zig");
 }
