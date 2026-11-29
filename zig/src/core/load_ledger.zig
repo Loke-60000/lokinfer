@@ -22,6 +22,8 @@ pub const Requests = struct {
     started: u64 = 0,
     requeued: u64 = 0,
     yields: u64 = 0,
+    /// Decoding streams that parked on disk so a waiting request could take their lane (TENSORFOLD_PREEMPT_TURN).
+    parked: u64 = 0,
     /// The queued requests by their stored wait reason: they sum to `waiting`.
     waiting_by_reason: [reasons.waits]u32 = @splat(0),
     /// Requests the host took and ended failed, by reason.
@@ -225,6 +227,7 @@ fn fold(base: *Groups, cur: Groups) void {
         b.started += r.started;
         b.requeued += r.requeued;
         b.yields += r.yields;
+        b.parked += r.parked;
         for (&b.failures, r.failures) |*x, y| x.* += y;
         b.restore_fallbacks += r.restore_fallbacks;
     }
@@ -237,6 +240,7 @@ fn addRequests(r: Requests, base: Requests) Requests {
     out.started += base.started;
     out.requeued += base.requeued;
     out.yields += base.yields;
+    out.parked += base.parked;
     for (&out.failures, base.failures) |*x, y| x.* += y;
     out.restore_fallbacks += base.restore_fallbacks;
     return out;

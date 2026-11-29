@@ -182,8 +182,14 @@ pub const Backend = struct {
         prompt_rows: bool = false,
         /// The backend stores `Stream.fill_at` as its pass runs: the status reader may count its fill totals.
         reports_fill: bool = false,
-        /// The stream left the rounds: free its caches and held drafts.
+        /// The stream left the rounds: free its caches and held drafts (a parked stream's: its record on disk).
         release: *const fn (ptr: *anyopaque, s: *Stream) void,
+        /// TENSORFOLD_PREEMPT_TURN: a detached stream's caches leave the device for disk and its lane is freed; on an
+        /// error they stay in place, the stream unchanged. Rows written at its last park are not written again.
+        park: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
+        /// A parked stream's caches back in a lane, bit for bit as they left (`cache_len` and `pending` unchanged).
+        /// error.LaneMemory: no room yet; error.Pending: its read is not in yet. Both leave it parked.
+        unpark: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// A prompt in pieces between rounds (`Rounds`) instead of `prefill`: begin, pieces, finish; null: whole only.
         begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
         piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,

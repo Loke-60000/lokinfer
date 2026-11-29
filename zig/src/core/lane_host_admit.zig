@@ -8,6 +8,7 @@ const fetch = @import("lane_host_fetch.zig");
 const pressure = @import("lane_host_pressure.zig");
 const ledger = @import("lane_host_ledger.zig");
 const Wait = @import("wait_reason.zig").Wait;
+const preempt = @import("lane_host_preempt.zig");
 
 /// The queued job to admit (its index), or null to hold, each job held stores why; the caller holds the lock.
 pub fn pick(h: *LaneHost) ?usize {
@@ -16,7 +17,8 @@ pub fn pick(h: *LaneHost) ?usize {
     if (!h.stale.load(.acquire)) fetch.queue(h); // disk states read ahead for queued requests, a lane free or not
     // a stale device takes no reply: `learn.refuse` ends the queued ones instead
     if (h.stale.load(.acquire)) return hold(h, .engine_unavailable);
-    if (h.queued.items.len == 0 or h.admitted.items.len >= @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes)) return hold(h, .engine_busy);
+    if (h.queued.items.len == 0 or preempt.running(h) >= preempt.laneLimit(h)) return hold(h, .engine_busy);
+    if (preempt.holdsQueue(h)) return hold(h, .engine_busy); // a parked stream that parked before the head goes first
     prefix.release(h); // requests whose awaited cut is in (or will not come) go on first
     const now: i96 = if (h.priority_age_ns > 0) std.Io.Clock.awake.now(h.io).toNanoseconds() else 0;
     while (true) { // a request that waits for a cut another prompt is filling stays queued, passed over
@@ -83,7 +85,7 @@ fn chooseAt(h: *LaneHost, now: i96) ?usize {
 }
 
 /// Whether `job` fits now: the host's ledger when it has one, else the family's own pool.
-fn fits(h: *const LaneHost, job: *const Job) bool {
+pub fn fits(h: *const LaneHost, job: *const Job) bool {
     if (ledger.priced(h)) return ledger.fits(h, job);
     const a = h.info_.admit.?;
     return a.fits(a.ctx, @intCast(job.request.prompt.len), job.request.max_tokens);
@@ -113,8 +115,7 @@ pub fn batches(h: *LaneHost) bool {
     if (h.core.fills() and h.core.backend.vtable.many_rows == 0) return false;
     h.lock();
     defer h.unlock();
-    const lanes_now = @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes);
-    return h.queued.items.len >= 2 and lanes_now -| h.admitted.items.len >= 2;
+    return h.queued.items.len >= 2 and preempt.laneLimit(h) -| preempt.running(h) >= 2 and !preempt.holdsQueue(h);
 }
 
 /// Every queued request a lane is free for, prompts in one pass (lone and warm ones as before); false: none taken.

@@ -44,6 +44,7 @@ pub fn render(w: *std.Io.Writer, s: ledger.Snapshot, id: Identity) !void {
         try gauge(w, "requests_started_total", "counter", "Requests the engine accepted into its queue.", r.started);
         try gauge(w, "requests_requeued_total", "counter", "Admitted requests that lost their lane for memory before a first token and queued again.", r.requeued);
         try gauge(w, "background_yields_total", "counter", "Background prompt passes that gave their lane up because foreground work arrived.", r.yields);
+        try gauge(w, "requests_parked_total", "counter", "Decoding streams that parked on disk after their turn so a waiting request could run.", r.parked);
     }
     if (s.work) |k| {
         try family(w, "scheduler_tokens_total", "counter", "Tokens the engine computed, restored or committed, by mode, as the work happened.");
@@ -98,6 +99,7 @@ pub fn object(a: Allocator, s: ledger.Snapshot, now_s: f64, model: []const u8) A
         try o.put(a, "requests_started", try json.intValue(a, r.started));
         try o.put(a, "requests_requeued", try json.intValue(a, r.requeued));
         try o.put(a, "background_yields", try json.intValue(a, r.yields));
+        try o.put(a, "requests_parked", try json.intValue(a, r.parked));
         try o.put(a, "waiting_prompt_tokens", try json.intValue(a, r.waiting_prompt_tokens));
         if (r.filling_left) |left| try o.put(a, "filling_prompt_tokens_left", try json.intValue(a, left));
         try o.put(a, "fill_unknown", .{ .bool = r.fill_unknown });

@@ -226,7 +226,7 @@ fn ledgerCounts(status: *api.Status, snap: api.load_ledger.Snapshot) void {
     const r = snap.requests orelse return;
     status.running = r.running;
     status.waiting = r.waiting;
-    status.preemptions = r.requeued + r.yields;
+    status.preemptions = r.requeued + r.yields + r.parked;
 }
 
 /// The fallback body's counts, never a zero: none when the ledger is parked or the parked stub (`stub`) answered.
@@ -277,7 +277,7 @@ pub fn stats(srv: *Server, conn: *Conn, a: Allocator) void {
     var work: ?api.load_ledger.Work = null;
     const snap = srv.load.read();
     if (snap.requests != null) {
-        preemptions = snap.requests.?.requeued + snap.requests.?.yields;
+        preemptions = snap.requests.?.requeued + snap.requests.?.yields + snap.requests.?.parked;
         requeued = snap.requests.?.requeued;
         work = snap.work;
     }

@@ -18,6 +18,7 @@ pub const State = struct {
     started: u64 = 0,
     requeued: u64 = 0,
     yields: u64 = 0,
+    parked: u64 = 0, // decoding streams parked on disk for a waiting request (TENSORFOLD_PREEMPT_TURN)
     prefill_compute: u64 = 0,
     prefill_cache: u64 = 0,
     decode: u64 = 0,
@@ -238,6 +239,7 @@ fn requests(h: *const LaneHost) ledger.Requests {
         .started = h.load.started,
         .requeued = h.load.requeued,
         .yields = h.load.yields,
+        .parked = h.load.parked,
         .waiting_by_reason = by_reason,
         .failures = h.load.failures,
         .restore_fallbacks = h.load.restore_fallbacks,

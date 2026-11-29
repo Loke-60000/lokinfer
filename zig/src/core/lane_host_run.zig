@@ -13,6 +13,7 @@ const scoring = @import("lane_host_score.zig");
 const memory_host = @import("lane_host_memory.zig");
 const lane_trace = @import("lane_trace.zig");
 const admit = @import("lane_host_admit.zig");
+const preempt = @import("lane_host_preempt.zig");
 
 pub fn run(h: *LaneHost) void {
     defer scoring.close(h);
@@ -36,7 +37,9 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
         scoring.answer(h);
         learn.refuse(h);
         if (memory) memory_host.answerOneInFlight(h);
+        preempt.resumeParked(h);
         while (h.admitOne()) {}
+        preempt.yieldTurn(h);
         fill.run(h);
         h.core.sweep() catch |err| {
             ends.failRound(h, err);
@@ -72,7 +75,7 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
                 continue;
             }
             if (@import("lane_activity.zig").idleRows(h, &activity)) continue;
-            if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes or admit.holds(h)))
+            if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or preempt.running(h) >= h.info_.lanes or admit.holds(h)))
                 h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
             h.unlock();
             continue;
