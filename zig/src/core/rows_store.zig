@@ -158,7 +158,7 @@ pub const Rows = struct {
         try r.settle(&dropped);
         r.stamp();
         r.sync_writes = o.sync_writes or (if (platform.c.getenv("TENSORFOLD_ROWS_SYNC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
-        r.compress = o.compress or (if (platform.c.getenv("TENSORFOLD_ROWS_COMPRESS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        r.compress = o.compress or (platform.environment.read(bool, "TENSORFOLD_ROWS_COMPRESS", false) catch false);
         r.staging_bytes = o.staging_bytes;
         r.min_tokens = if (o.min_tokens > 0) o.min_tokens else minTokensEnv();
         r.next_job = @truncate(@as(u128, @intCast(write.nowNs())));

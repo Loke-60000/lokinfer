@@ -24,8 +24,7 @@ pub const per_turn: u64 = 64 << 20;
 
 /// TENSORFOLD_ROWS_ASYNC=1 (exactly 1; unset, empty and 0 are off; the environment check refuses anything else).
 pub fn fromEnv() bool {
-    const v = @import("sys").c.getenv("TENSORFOLD_ROWS_ASYNC") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+    return @import("sys").environment.read(bool, "TENSORFOLD_ROWS_ASYNC", false) catch false;
 }
 
 /// A state handed over: the evicted entry (its tokens, position and snapshot) and what gives its memory back.
