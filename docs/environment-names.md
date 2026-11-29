@@ -199,12 +199,19 @@ reports the setting's own value, does not count as logging.
 | `PLE_LAYERS` | tool, test | logs |
 | `SPARK_LOAD_LIMIT_GB` | release, tool, test | other |
 | `STEP5_LOAD_LIMIT_GB` | release, tool, test | other |
+| `TENSORFOLD_ABLATE` | release, tool, test | loads |
+| `TENSORFOLD_ABLATE_MODEL` | release, tool, test | other |
+| `TENSORFOLD_ABLATE_SCALE` | release, tool, test | other |
 | `TENSORFOLD_AOTRITON` | release, tool, test | loads |
 | `TENSORFOLD_API_KEY` | release, tool, test | other |
 | `TENSORFOLD_BENCHMARK_TOKEN` | release, tool, test | other |
 | `TENSORFOLD_CHECKPOINT_SHA256` | release, tool, test | other |
 | `TENSORFOLD_CUDA_KERNELS` | release, tool, test | loads |
 | `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` | release, tool, test | other |
+| `TENSORFOLD_DECISION_IDS` | release, tool, test | other |
+| `TENSORFOLD_DECISION_MAX_TOKENS` | release, tool, test | other |
+| `TENSORFOLD_DECISION_ROWS` | release, tool, test | other |
+| `TENSORFOLD_DECISION_SHARE` | release, tool, test | other |
 | `TENSORFOLD_DEVICE_CHECK` | release, tool | other |
 | `TENSORFOLD_DORY_GRAPHS` | release, tool, test | other |
 | `TENSORFOLD_DORY_KV_PAGES` | release, tool, test | other |
@@ -212,6 +219,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_GEMMA4_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_HIP` | tool, test | loads |
 | `TENSORFOLD_HIP_MEMORY_LIMIT_GB` | tool, test | other |
+| `TENSORFOLD_IDENTITIES` | release, tool, test | loads |
 | `TENSORFOLD_KOLIBRI_GRAPHS` | release, tool, test | other |
 | `TENSORFOLD_KOLIBRI_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LAUNCH_URL` | release, tool, test | other |
@@ -238,6 +246,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_PRESSURE_CACHE_PERCENT` | release, tool, test | other |
 | `TENSORFOLD_PRIORITY_AGE_MS` | release, tool, test | other |
 | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | release, tool, test | other |
+| `TENSORFOLD_PROMPT_CACHE_PARTIAL` | release, tool, test | other |
 | `TENSORFOLD_PULL_CONNECT_SECONDS` | release, tool, test | other |
 | `TENSORFOLD_PULL_STALL_SECONDS` | release, tool, test | other |
 | `TENSORFOLD_REQUEST_JOURNAL` | release, tool, test | writes-content |
@@ -246,6 +255,8 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_RESTORE_PREFETCH` | release, tool, test | other |
 | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
 | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
+| `TENSORFOLD_ROWS_MIN_TOKENS` | release, tool, test | other |
+| `TENSORFOLD_ROWS_RETURNING` | release, tool, test | other |
 | `TENSORFOLD_ROWS_SYNC` | release, tool, test | other |
 | `TENSORFOLD_SEED_SALT` | release, tool, test | other |
 | `TENSORFOLD_SPARK25_KV_PAGES` | release, tool, test | other |
@@ -519,7 +530,9 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_DRAFTS` | release, tool, test | other |
 | `TF_FLASHNEXT_DRAFTS_GREEDY` | release, tool, test | other |
 | `TF_FLASHNEXT_DRAFT_HEAD` | release, tool, test | other |
+| `TF_FLASHNEXT_DRAFT_VOCAB` | release, tool, test | loads |
 | `TF_FLASHNEXT_DUMP` | release, tool, test | loads |
+| `TF_FLASHNEXT_ENGINE_PAGED` | release, tool, test | other |
 | `TF_FLASHNEXT_FACT_ROWS` | release, tool, test | other |
 | `TF_FLASHNEXT_FIRST_EARLY` | release, tool, test | other |
 | `TF_FLASHNEXT_FUSED_SPLIT` | release, tool, test | other |
@@ -532,8 +545,10 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_GREEDY_WIDE` | release, tool, test | other |
 | `TF_FLASHNEXT_GROUPED_ROWS` | release, tool, test | other |
 | `TF_FLASHNEXT_HC_FUSE` | release, tool, test | other |
+| `TF_FLASHNEXT_HEAD_KV` | release, tool, test | other |
 | `TF_FLASHNEXT_KEEP_INPASS` | release, tool, test | other |
 | `TF_FLASHNEXT_KEEP_LATE` | release, tool, test | other |
+| `TF_FLASHNEXT_KV4` | release, tool, test | other |
 | `TF_FLASHNEXT_KV_PAGES` | release, tool, test | other |
 | `TF_FLASHNEXT_KV_PAGES_ALL` | release, tool, test | other |
 | `TF_FLASHNEXT_KV_PAGE_TEST` | release, tool, test | other |
@@ -547,6 +562,7 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_PROMPT` | release, tool, test | other |
 | `TF_FLASHNEXT_PROMPT_BF16` | release, tool, test | other |
 | `TF_FLASHNEXT_PROMPT_EXPERT_TILE` | release, tool, test | other |
+| `TF_FLASHNEXT_PROMPT_MX128` | release, tool, test | other |
 | `TF_FLASHNEXT_READOUT_FUSED` | release, tool, test | other |
 | `TF_FLASHNEXT_READOUT_ROWS` | release, tool, test | other |
 | `TF_FLASHNEXT_REPEAT` | release, tool, test | other |

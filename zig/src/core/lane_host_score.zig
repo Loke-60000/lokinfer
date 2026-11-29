@@ -102,7 +102,7 @@ pub fn answer(h: *LaneHost) void {
     if (h.core.activeCount() == 0) return answerWith(h, null); // nothing decoding: every score to its end
     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     if (t0 < h.scores.next_ns) return answerWith(h, 0); // the decoders' time: new scores queue, none steps
-    answerWith(h, envSize("TENSORFOLD_DECISION_ROWS", rows_beside_default));
+    answerWith(h, envSize(std.c.getenv("TENSORFOLD_DECISION_ROWS"), rows_beside_default));
     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     h.scores.next_ns = t1 + owed(t1 - t0, envShare());
 }
@@ -128,7 +128,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
         for (list) |a| {
             var longest: usize = 0;
             for (a.branches) |b| longest = @max(longest, b.len);
-            if (a.prompt.len + longest > envSize("TENSORFOLD_DECISION_MAX_TOKENS", max_tokens_default)) {
+            if (a.prompt.len + longest > envSize(std.c.getenv("TENSORFOLD_DECISION_MAX_TOKENS"), max_tokens_default)) {
                 std.log.warn("lane host: a decision of {d} prompt tokens passes TENSORFOLD_DECISION_MAX_TOKENS", .{a.prompt.len});
                 a.failed = true;
                 finished.append(h.gpa, a) catch {};
@@ -217,9 +217,9 @@ fn envShare() f64 {
     return if (x > 0 and x <= 1) x else share_default;
 }
 
-/// A positive whole-number setting, else `default` (unset, empty or malformed).
-fn envSize(name: [:0]const u8, default: usize) usize {
-    const v = std.c.getenv(name) orelse return default;
+/// A positive whole-number setting's value, else `default` (unset, empty or malformed).
+fn envSize(value: ?[*:0]const u8, default: usize) usize {
+    const v = value orelse return default;
     const n = std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.span(v), " "), 10) catch return default;
     return if (n == 0) default else n;
 }

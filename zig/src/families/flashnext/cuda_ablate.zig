@@ -40,7 +40,7 @@ pub const Ablation = struct {
         var names: [identities.max]identities.Identity = undefined;
         const listed = try identities.fromEnv(&names);
         if (listed.len == 0) return null;
-        const scale: f32 = if (env("TENSORFOLD_ABLATE_SCALE")) |v| std.fmt.parseFloat(f32, v) catch return error.BadAblateScale else 1;
+        const scale: f32 = if (std.c.getenv("TENSORFOLD_ABLATE_SCALE")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch return error.BadAblateScale else 1;
         if (!std.math.isFinite(scale)) return error.BadAblateScale;
         const host = try gpa.alloc(f32, listed.len * stride);
         defer gpa.free(host);
@@ -251,10 +251,6 @@ fn asked(pass: anytype, a: *const Ablation, layer: usize, kind: Ablation.Kind) b
 fn fill(pass: anytype, at: usize, rows: usize, id: u8) !void {
     const d = pass.stream.d;
     try d.check(d.api.cuMemsetD32Async(pass.s.who + at * 4, id, rows, pass.stream.handle), "cuMemsetD32Async");
-}
-
-fn env(name: [:0]const u8) ?[]const u8 {
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
 }
 
 test "identities are refused at --tp 2 before anything loads, the legacy pair too; a malformed list is refused" {
