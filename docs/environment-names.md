@@ -256,6 +256,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
 | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
 | `TENSORFOLD_ROWS_ASYNC` | release, tool, test | other |
+| `TENSORFOLD_ROWS_COMPRESS` | release, tool, test | other |
 | `TENSORFOLD_ROWS_KEY_FILE` | release, tool, test | loads |
 | `TENSORFOLD_ROWS_MIN_TOKENS` | release, tool, test | other |
 | `TENSORFOLD_ROWS_RETURNING` | release, tool, test | other |

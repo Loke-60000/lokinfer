@@ -74,6 +74,7 @@ pub const Options = struct {
     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
     min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
     key: ?seal.Key = null, // files sealed under this key (TENSORFOLD_ROWS_KEY_FILE's when null; neither: plain)
+    compress: bool = false, // payloads packed before sealing (TENSORFOLD_ROWS_COMPRESS=1 sets it too)
 };
 
 /// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
@@ -136,6 +137,7 @@ pub const Rows = struct {
     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
     key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
     behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
+    compress: bool = false, // TENSORFOLD_ROWS_COMPRESS=1: every payload written packed (rows_pack.zig), then sealed
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
@@ -148,6 +150,7 @@ pub const Rows = struct {
         try r.settle(&dropped);
         r.stamp();
         r.sync_writes = o.sync_writes or (if (platform.c.getenv("TENSORFOLD_ROWS_SYNC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        r.compress = o.compress or (if (platform.c.getenv("TENSORFOLD_ROWS_COMPRESS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         r.staging_bytes = o.staging_bytes;
         r.min_tokens = if (o.min_tokens > 0) o.min_tokens else minTokensEnv();
         r.next_job = @truncate(@as(u128, @intCast(write.nowNs())));

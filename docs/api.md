@@ -1645,6 +1645,8 @@ same bytes. That comparison writer retains blocking I/O; the bounded disk wait u
 With `TF_KV_SHARE`, `TENSORFOLD_ROWS_ASYNC=1` writes each evicted state behind instead: the engine copies it out a
 block or 16 MiB at a time between rounds and a writer thread writes the pieces, so the streams decoding meanwhile do
 not stop. The state's pages stay in use until its last piece is out, and a request that needs them waits for that.
+`TENSORFOLD_ROWS_COMPRESS=1` compresses each file without loss before it is encrypted, about 1.4 times smaller for
+cache rows; a read back then costs more CPU time than it saves disk time on a fast disk.
 `TF_IMPRINT_VERIFY=1` reads threaded writes back against their owned staging before publication.
 
 On CUDA, Nemotron, the Qwen3.5 hybrids, Flash Next, Gemma 4, Dory and Spark2.5 take `--spill-gib` and

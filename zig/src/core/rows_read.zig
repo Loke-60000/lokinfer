@@ -44,7 +44,7 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges: 
     const p = try file.path(&buf, r.dir, &chain.hex(name), ext, false);
     var o = file.open(p, kind, name, r.key) catch |err| return bad(r, name, ext, err);
     defer o.close();
-    if (o.trailer.payload != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
+    if (file.rawLen(o.trailer) != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
     const stage = try r.staged(n);
     const got = file.payload(&o, stage) catch |err| return bad(r, name, ext, err);
     try scatter(r, name, ext, saved, ranges, got);

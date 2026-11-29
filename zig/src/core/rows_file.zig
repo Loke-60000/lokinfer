@@ -4,6 +4,7 @@ const platform = @import("sys");
 const builtin = @import("builtin");
 const chain = @import("rows_chain.zig");
 const aead = @import("rows_seal.zig");
+const pack = @import("rows_pack.zig");
 const Name = chain.Name;
 
 const MAGIC: u32 = 0x42524654; // "TFRB"
@@ -17,6 +18,15 @@ pub const Kind = enum(u32) { block = 1, state = 2 };
 
 /// A trailer flag: the payload and metadata are sealed under TENSORFOLD_ROWS_KEY_FILE's key (bit 0 is a state's own).
 pub const sealed: u32 = 2;
+
+/// A trailer flag: the payload is packed frames (TENSORFOLD_ROWS_COMPRESS, rows_pack.zig), sealed after packing, and
+/// the trailer's `reserved` word holds its length unpacked.
+pub const packed_flag: u32 = 4;
+
+/// A file's payload bytes once read: unpacked when it is packed.
+pub fn rawLen(t: Trailer) u64 {
+    return if (t.flags & packed_flag != 0) t.reserved else t.payload;
+}
 
 /// Every file's last 96 bytes: what it is, its sizes and hashes, its name and (a state) its position.
 pub const Trailer = extern struct {
@@ -112,6 +122,8 @@ pub const Writer = struct {
     dest: [1200]u8 = undefined,
     dest_len: usize = 0,
     sealing: ?Sealing = null,
+    packer: ?*pack.Packer = null, // TENSORFOLD_ROWS_COMPRESS: each append packed before it is sealed and written
+    raw: u64 = 0, // payload bytes appended, before packing
 
     /// A sealed file's key and its payload's stream (its metadata's starts when the trailer is known).
     const Sealing = struct { key: aead.Key, payload: aead.Stream };
@@ -153,8 +165,36 @@ pub const Writer = struct {
         return w.tmp[0..w.tmp_len :0];
     }
 
-    /// Payload bytes, appended (sealed, they are hashed as they land on disk).
+    /// The payload packed from here on (TENSORFOLD_ROWS_COMPRESS): frames of at most `pack.frame` bytes each append.
+    pub fn compress(w: *Writer) !void {
+        std.debug.assert(w.payload == 0 and w.packer == null);
+        const p = try pack_memory.create(pack.Packer);
+        errdefer pack_memory.destroy(p);
+        p.* = try pack.Packer.init(pack_memory);
+        w.packer = p;
+    }
+
+    fn dropPacker(w: *Writer) void {
+        const p = w.packer orelse return;
+        p.deinit(pack_memory);
+        pack_memory.destroy(p);
+        w.packer = null;
+    }
+
+    /// Payload bytes, appended (packed first when it compresses; sealed, they are hashed as they land on disk).
     pub fn append(w: *Writer, bytes: []const u8) !void {
+        w.raw += bytes.len;
+        const p = w.packer orelse return w.write(bytes);
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = @min(pack.frame, bytes.len - at);
+            try w.write(p.pack(bytes[at..][0..n]));
+            at += n;
+        }
+    }
+
+    /// Payload bytes as they go on disk.
+    fn write(w: *Writer, bytes: []const u8) !void {
         if (w.sealing) |*s| try w.sealedPut(&s.payload, bytes, &w.hash) else {
             w.hash.update(bytes);
             try put(w.io, w.fd, bytes);
@@ -187,6 +227,11 @@ pub const Writer = struct {
         var trailer = t;
         trailer.payload = w.payload;
         trailer.payload_hash = w.hash.final();
+        if (w.packer != null) {
+            trailer.flags |= packed_flag; // authenticated with the metadata, sealed
+            trailer.reserved = w.raw;
+        }
+        w.dropPacker();
         var mh = std.hash.Wyhash.init(1);
         if (w.sealing) |*s| {
             // the metadata, then the envelope, both under the metadata's hash: every byte between payload and trailer
@@ -225,6 +270,7 @@ pub const Writer = struct {
 
     /// A write given up: the `.part` file goes.
     pub fn abort(w: *Writer) void {
+        w.dropPacker();
         if (w.fd >= 0) _ = platform.c.close(w.fd);
         w.fd = -1;
         _ = platform.c.unlink(w.tmpPath());
@@ -309,8 +355,24 @@ pub fn open(file: [:0]const u8, kind: Kind, name: ?Name, key: ?aead.Key) !Opened
     return o;
 }
 
-/// The payload into `into` (aligned reads from offset 0), checked against its hash; the bytes are its first `payload`.
+/// Where a writer's packing buffers and a packed payload's read live (page-sized, freed whole).
+const pack_memory = std.heap.page_allocator;
+
+/// The payload into `into`, checked against its hash (and opened, sealed), unpacked when it is packed: its first
+/// `rawLen` bytes. A packed payload is read into a buffer of its own first.
 pub fn payload(o: *const Opened, into: Stage) ![]u8 {
+    if (o.trailer.flags & packed_flag == 0) return stored(o, into);
+    const raw = o.trailer.reserved;
+    if (std.mem.alignForward(u64, raw, alignment) > into.len) return error.RowsStage;
+    const buf = try stage(pack_memory, o.trailer.payload);
+    defer pack_memory.free(buf);
+    const got = try stored(o, buf);
+    pack.unpack(pack_memory, got, into[0..@intCast(raw)]) catch return error.RowsRead; // checked, yet no frames: damaged
+    return into[0..@intCast(raw)];
+}
+
+/// The payload as stored into `into` (aligned reads from offset 0), checked against its hash; its first `payload` bytes.
+fn stored(o: *const Opened, into: Stage) ![]u8 {
     const n = o.trailer.payload;
     const span = std.mem.alignForward(u64, n, alignment);
     if (span > into.len) return error.RowsStage;

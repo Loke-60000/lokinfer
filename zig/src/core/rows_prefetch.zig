@@ -438,7 +438,7 @@ pub fn readFiles(f: *Prefetch, rd: *Read) anyerror!void {
         const path = try file.path(&buf, f.dir, &chain.hex(p.name), ext(p.kind), false);
         var o = try file.open(path, p.kind, p.name, f.key);
         defer o.close();
-        if (o.trailer.payload != p.len or o.trailer.block != f.block or o.trailer.at != p.at) return error.RowsRead;
+        if (file.rawLen(o.trailer) != p.len or o.trailer.block != f.block or o.trailer.at != p.at) return error.RowsRead;
         const span = std.mem.alignForward(u64, p.len, file.alignment);
         _ = try file.payload(&o, @alignCast(rd.buf[@intCast(p.off)..][0..@intCast(span)]));
         rd.disk += o.trailer.payload + o.trailer.meta + @sizeOf(file.Trailer);

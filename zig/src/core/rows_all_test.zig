@@ -12,6 +12,8 @@ test {
     _ = @import("rows_borrowed_test.zig");
     _ = @import("rows_async_test.zig");
     _ = @import("rows_behind_test.zig");
+    _ = @import("rows_pack.zig");
+    _ = @import("rows_compress_test.zig");
     _ = @import("rows_close_test.zig");
     _ = @import("rows_stage_test.zig");
     _ = @import("rows_select_test.zig");

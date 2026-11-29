@@ -56,6 +56,7 @@ pub const Worker = struct {
     dir: [:0]u8,
     io: file.IO,
     key: ?seal.Key,
+    compress: bool, // TENSORFOLD_ROWS_COMPRESS: payloads packed before they are sealed
     limit: u64,
     used: u64 = 0,
     slots: [max_jobs]?*Job = @splat(null),
@@ -66,12 +67,12 @@ pub const Worker = struct {
     refs: std.atomic.Value(u32) = .init(2),
     thread: std.Thread,
 
-    pub fn open(dir: []const u8, limit: u64, io: file.IO, key: ?seal.Key) !*Worker {
+    pub fn open(dir: []const u8, limit: u64, io: file.IO, key: ?seal.Key, compress: bool) !*Worker {
         const w = try allocator.create(Worker);
         errdefer allocator.destroy(w);
         const owned = try allocator.dupeSentinel(u8, dir, 0);
         errdefer allocator.free(owned);
-        w.* = .{ .dir = owned, .io = io, .key = key, .limit = limit, .thread = undefined };
+        w.* = .{ .dir = owned, .io = io, .key = key, .compress = compress, .limit = limit, .thread = undefined };
         w.thread = try std.Thread.spawn(.{}, run, .{w});
         return w;
     }
@@ -249,6 +250,7 @@ pub const Worker = struct {
             f.writer = try file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id, w.key);
             const out = &f.writer.?;
             out.io = w.io;
+            if (w.compress) try out.compress(); // a failure ends the job: destroy aborts the writer
             var off: usize = 0;
             while (off < f.payload.len) {
                 if (!w.valid(j)) return error.Cancelled;
@@ -258,7 +260,7 @@ pub const Worker = struct {
             }
             if (!w.valid(j)) return error.Cancelled;
             f.bytes = try out.seal(f.trailer, f.meta, true);
-            if (j.verify) try if (w.key) |k| verifySealed(f, k) else verifyFile(f);
+            if (j.verify) try if (w.key != null or w.compress) verifyRead(f, w.key) else verifyFile(f);
         }
         if (!w.valid(j)) return error.Cancelled;
     }
@@ -320,12 +322,12 @@ fn verifyFile(f: *const File) !void {
     for (f.meta) |m| try compare(fd, m, &offset);
 }
 
-/// A sealed file read back as the store reads it, its plaintext compared with what was staged.
-fn verifySealed(f: *const File, key: seal.Key) !void {
+/// A sealed or packed file read back as the store reads it, its plaintext compared with what was staged.
+fn verifyRead(f: *const File, key: ?seal.Key) !void {
     const w = &f.writer.?;
     var o = file.open(w.tmp[0..w.tmp_len :0], if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name, key) catch return error.VerifyFailed;
     defer o.close();
-    if (o.trailer.payload != f.payload.len) return error.VerifyFailed;
+    if (file.rawLen(o.trailer) != f.payload.len) return error.VerifyFailed;
     const stage = try file.stage(allocator, f.payload.len);
     defer allocator.free(stage);
     const got = file.payload(&o, stage) catch return error.VerifyFailed;
@@ -370,7 +372,7 @@ fn job(id: u64, wants: []Want, files: []File) Job {
 }
 
 fn threadless() Worker {
-    return .{ .dir = undefined, .io = .{}, .key = null, .limit = 1 << 20, .thread = undefined };
+    return .{ .dir = undefined, .io = .{}, .key = null, .compress = false, .limit = 1 << 20, .thread = undefined };
 }
 
 test "rows io: jobs are run and taken in the order they were staged, whatever slot each holds" {

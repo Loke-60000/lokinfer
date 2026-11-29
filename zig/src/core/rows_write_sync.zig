@@ -206,6 +206,7 @@ fn unit(r: *Rows, j: *Job) !void {
         var wr = try file.Writer.open(r.dir, &chain.hex(w.name), ".blk", r.key);
         errdefer wr.abort();
         wr.io = r.file_io;
+        if (r.compress) try wr.compress();
         try wr.append(stage[0..@intCast(n)]);
         const bytes = try wr.finish(.{ .kind = @backingInt(file.Kind.block), .payload = 0, .payload_hash = 0, .name = w.name, .block = r.keying.block }, &.{}, false);
         try r.blocks.put(r.gpa, chain.stem(w.name), .{ .bytes = bytes });
@@ -217,6 +218,7 @@ fn unit(r: *Rows, j: *Job) !void {
     if (j.writer == null) {
         j.writer = try file.Writer.open(r.dir, &chain.hex(j.name), ".st", r.key);
         j.writer.?.io = r.file_io;
+        if (r.compress) try j.writer.?.compress(); // a failure ends the job, which aborts the writer
     }
     if (j.own_i < j.own.len) {
         var pieces: std.ArrayList(image.Range) = .empty;

@@ -52,6 +52,7 @@ const Pipe = struct {
     stopped: std.atomic.Value(bool) = .init(false),
     dir: [:0]u8,
     key: ?seal.Key,
+    compress: bool,
     file_io: file.IO,
     state: ?file.Writer = null, // the thread's alone: the state file being written
     poisoned: bool = false, // the thread's alone: an op of this state failed, so its file is never finished
@@ -104,6 +105,7 @@ const Pipe = struct {
                 var w = try file.Writer.open(p.dir, &chain.hex(op.name), ".blk", p.key);
                 errdefer w.abort();
                 w.io = p.file_io;
+                if (p.compress) try w.compress();
                 try w.append(op.bytes);
                 op.written = try w.finish(op.trailer, &.{}, false);
             },
@@ -118,6 +120,7 @@ const Pipe = struct {
         if (p.state == null) {
             p.state = try file.Writer.open(p.dir, &chain.hex(name), ".st", p.key);
             p.state.?.io = p.file_io;
+            if (p.compress) try p.state.?.compress(); // a failure poisons the state, which aborts the writer
         }
         return &p.state.?;
     }
@@ -164,7 +167,7 @@ pub fn open(r: *Rows) !void {
     errdefer r.gpa.destroy(b);
     const p = try r.gpa.create(Pipe);
     errdefer r.gpa.destroy(p);
-    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .key = r.key, .file_io = r.file_io };
+    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .key = r.key, .compress = r.compress, .file_io = r.file_io };
     errdefer r.gpa.free(p.dir);
     p.thread = try std.Thread.spawn(.{}, Pipe.run, .{p});
     b.* = .{ .pipe = p };
