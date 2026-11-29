@@ -27,6 +27,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_QMMF_HALF_BELOW` | Whole native-size nonnegative block count; zero disables half tiles; default 96 |
 | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
 | `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+| `TENSORFOLD_ROWS_RETURNING` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: `TF_KV_SHARE`'s disk tier writes only states of conversations that came back ([profiles](profiles.md)) |
 | `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
 | `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
 | `TENSORFOLD_DECISION_SHARE` | The share of the engine's time decision steps take while other streams decode; (0, 1], default 0.1 |

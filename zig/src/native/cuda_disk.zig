@@ -225,8 +225,10 @@ pub fn attachShared(comptime F: type, o: api.Open, root: []const u8, id: u64, ra
     var opts = options(o, root, id, prompts.store.rules);
     opts.slots = null; // the tree's snapshot slots bound RAM (TF_KV_SHARE=n), not --checkpoint-slots
     try prompts.attachDisk(F, opts, rate);
+    prompts.store.tree.returning_only = api.prompt_radix.returningEnv();
     const r = prompts.disk.?;
-    std.log.info("{s}: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB), written as the shared store evicts them", .{ F.model_type, r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20 });
+    const which = if (prompts.store.tree.returning_only) "those of conversations that came back" else "every one";
+    std.log.info("{s}: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB), written as the shared store evicts them ({s})", .{ F.model_type, r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20, which });
 }
 
 /// The disk store's options under `o` for identity `id` and a store's rules.

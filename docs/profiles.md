@@ -56,7 +56,8 @@ Coverage includes:
 - Every CUDA family whose host prompt cache the CUDA host builds (Nemotron, Nemotron Omni, GLM, MiniMax M3, Qwen3.5
   dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory): `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` and
   `TENSORFOLD_PROMPT_CACHE_PARTIAL`, exact `1` only.
-- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`.
+- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`, and `TENSORFOLD_ROWS_RETURNING` for the shared
+  store's disk tier, exact `1` only.
 - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
   every stream's caches are contiguous and made at open.
 - Gemma 4 on CUDA: `TENSORFOLD_GEMMA4_KV_PAGES`, global caches in pool pages by default, where `0` keeps them linear.
@@ -79,6 +80,14 @@ would keep passes the whole cache budget, it keeps one at the furthest row past 
 holds (on a 256-token block edge when one is past it), so the next turn prefills only what lies past that row
 instead of the whole prompt. That state may evict every other kept state. Families whose states sit on planned
 chunk starts keep nothing, as before. Off: a state past the budget is refused and nothing is evicted.
+
+`TENSORFOLD_ROWS_RETURNING=1` changes which evicted states `TF_KV_SHARE`'s store writes to its disk tier, never a
+token. An evicted state is then written only when its conversation came back (the pass that kept
+it resumed a kept state, or began like a state evicted without a write), when a later prompt resumed it, or when it is
+a shared system cut; the store remembers the last 64 unwritten states by their length and a hash of their first 4,096
+tokens. A one-off prompt never reaches the disk, and a conversation that returns after its first state was dropped
+prefills once more, then its states are written. A planned stop's writes follow the same rule. Off (unset or `0`):
+every evicted state is written, as before.
 
 `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS=1` ([#2346](https://github.com/ashhart/TensorFold/issues/2346)) changes which
 prompt states are kept, never a token. A new state may then evict only its own conversation's states: kept states

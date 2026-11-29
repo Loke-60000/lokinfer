@@ -65,6 +65,7 @@ const valid = [_]Case{
     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "1", .n = 1 },
     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "0", .n = 0 },
     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "1", .n = 1 },
+    .{ .name = "TENSORFOLD_ROWS_RETURNING", .raw = "1", .n = 1 },
     .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
@@ -217,8 +218,8 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
 }
 
-test "environment: the keep-others and partial switches are exact 0 or 1, checked when the CUDA backend starts" {
-    for ([_][:0]const u8{ "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", "TENSORFOLD_PROMPT_CACHE_PARTIAL" }) |name| {
+test "environment: the keep-others, partial and rows-returning switches are exact 0 or 1, checked when the CUDA backend starts" {
+    for ([_][:0]const u8{ "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", "TENSORFOLD_PROMPT_CACHE_PARTIAL", "TENSORFOLD_ROWS_RETURNING" }) |name| {
         for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
             try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
             const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .cuda = true })).?;

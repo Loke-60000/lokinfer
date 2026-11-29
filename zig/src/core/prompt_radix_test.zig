@@ -514,3 +514,51 @@ test "a store refuses rules it cannot keep: no page, or a planned grid that is n
     var s = try newStore(&f, .{ .page = 4, .planned = true, .grid = 8 });
     s.deinit();
 }
+
+test "returning_only: an evicted state is written once its conversation came back, a one-off prompt's never" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = std.testing.allocator };
+    var s = try newStore(&f, rules);
+    defer s.deinit();
+    s.limit(.{ .pages = 40, .snaps = 1 }); // one state at a time: each keep evicts the last
+    const Written = struct {
+        ats: std.ArrayList(u32) = .empty,
+        fn call(ctx: *anyopaque, _: []const u32, at: u32, _: Saved, _: []const u32) void {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            w.ats.append(std.testing.allocator, at) catch unreachable;
+        }
+    };
+    var written: Written = .{};
+    defer written.ats.deinit(std.testing.allocator);
+    s.tree.spill = .{ .ctx = &written, .call = Written.call };
+    s.tree.returning_only = true;
+    var mine: std.ArrayList(u32) = .empty;
+
+    const one_off = seq(24, 0);
+    _ = try pass(&f, &s, a, &one_off, 20, &.{}, &mine);
+    f.leave(mine.items);
+    const other = seq(24, 500);
+    _ = try pass(&f, &s, a, &other, 20, &.{}, &mine); // evicts the first: not written, remembered as gone
+    f.leave(mine.items);
+    try std.testing.expectEqual(@as(usize, 0), written.ats.items.len);
+    try std.testing.expectEqual(@as(u64, 1), s.tree.unwritten);
+
+    const back = seq(40, 0); // the first conversation's next turn: nothing to resume, but it came back
+    const plan = try pass(&f, &s, a, &back, 36, &.{}, &mine);
+    try std.testing.expectEqual(@as(u32, 0), plan.from);
+    f.leave(mine.items);
+    try std.testing.expectEqual(@as(usize, 0), written.ats.items.len); // `other` went unwritten too
+
+    const next = seq(24, 900);
+    _ = try pass(&f, &s, a, &next, 20, &.{}, &mine); // evicts the returning conversation's state: written
+    f.leave(mine.items);
+    try std.testing.expectEqualSlices(u32, &.{36}, written.ats.items);
+
+    s.tree.returning_only = false; // TENSORFOLD_ROWS_RETURNING=0: every evicted state, as before
+    _ = try pass(&f, &s, a, &other, 20, &.{}, &mine);
+    f.leave(mine.items);
+    try std.testing.expectEqualSlices(u32, &.{ 36, 20 }, written.ats.items);
+    try std.testing.expectEqual(s.tree.snaps, f.live);
+}
