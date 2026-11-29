@@ -40,6 +40,9 @@ pub const pages = @import("cuda_pages.zig");
 /// The attention caches' formats (--kv-cache), a state's bytes in each, and a stream's at the window
 pub const kv_format = @import("cuda_kv.zig");
 pub const snap = @import("cuda_snap.zig");
+/// The pool's lanes and a kept state's disk image, for flashnext-park-gpu
+pub const kv_lanes = @import("cuda_kv_lanes.zig");
+pub const disk = @import("cuda_disk.zig");
 pub const lanes_load = @import("cuda_lanes_load.zig");
 /// The row-by-row reference path, for flashnext-prompt
 pub const row_path = @import("cuda_rows.zig");

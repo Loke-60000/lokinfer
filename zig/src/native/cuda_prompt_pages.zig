@@ -144,6 +144,7 @@ pub const Adapter = struct {
             x.store.tree.family.vtable.drop(x.store.tree.family.ptr, b.state.saved);
             x.gpa.free(b.state.pages);
             x.gpa.free(b.entry.tokens);
+            x.gpa.free(b.entry.decode_spans);
             x.gpa.destroy(b);
         }
     };
@@ -216,6 +217,54 @@ pub const Adapter = struct {
         return out;
     }
 
+    /// TENSORFOLD_PREEMPT_TURN: a parked stream's state written behind as a park record; it needs the disk tier with
+    /// its writer thread (--spill-gib or --learn-conversations, and TENSORFOLD_ROWS_ASYNC=1).
+    fn park(ctx: *anyopaque, p: hooks.Prompts.Park) anyerror!void {
+        const x = of(ctx);
+        const drop = x.store.tree.family.vtable.drop;
+        const r = x.disk orelse {
+            drop(x.store.tree.family.ptr, p.saved);
+            return error.NoDiskTier;
+        };
+        if (r.behind == null) {
+            drop(x.store.tree.family.ptr, p.saved);
+            return error.RowsSync;
+        }
+        const b = Held.make(x, p.tokens, p.at, p.saved, p.pages) orelse {
+            drop(x.store.tree.family.ptr, p.saved);
+            return error.OutOfMemory;
+        };
+        b.entry.decode_spans = x.gpa.dupe([2]u32, p.spans) catch |err| {
+            Held.release(x, &b.entry);
+            return err;
+        };
+        rows.park.hand(r, p.serial, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release } }) catch |err| {
+            Held.release(x, &b.entry);
+            return err;
+        };
+    }
+
+    fn unpark(ctx: *anyopaque, serial: u64) anyerror!hooks.PagedState {
+        const x = of(ctx);
+        const r = x.disk orelse return error.NoDiskTier;
+        if (rows.park.phase(r, serial) == .ready and !rows.park.reading(r, serial) and rows.park.readAhead(r, serial)) return error.Pending;
+        if (rows.park.reading(r, serial)) return error.Pending;
+        const saved = rows.park.read(r, serial) catch |err| return if (err == error.NoCachePages) error.LaneMemory else err;
+        const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
+        defer x.pool.gpa.destroy(w);
+        return w.*;
+    }
+
+    fn dropPark(ctx: *anyopaque, serial: u64) void {
+        const r = of(ctx).disk orelse return;
+        rows.park.drop(r, serial);
+    }
+
+    fn parking(ctx: *anyopaque) bool {
+        const r = of(ctx).disk orelse return false;
+        return if (r.behind) |b| b.holds() else false;
+    }
+
     fn report(ctx: *anyopaque, prompt: usize, from: u32, kept: u64) void {
         of(ctx).store.report(prompt, from, kept);
     }
@@ -224,7 +273,7 @@ pub const Adapter = struct {
         of(ctx).gpa.free(marks);
     }
 
-    const vtable: hooks.Prompts.VTable = .{ .begin = begin, .keep = keep, .report = report, .free = free };
+    const vtable: hooks.Prompts.VTable = .{ .begin = begin, .keep = keep, .report = report, .free = free, .park = park, .unpark = unpark, .drop_park = dropPark, .parking = parking };
 };
 
 const testing = std.testing;
@@ -401,7 +450,7 @@ const Paged = struct {
             st.* = .{ .at = at, .own = @splat(0) };
             const w = try pool.gpa.create(hooks.PagedState);
             errdefer pool.gpa.destroy(w);
-            w.* = .{ .saved = st, .pages = try hooks.holdBlob(pool.gpa, pool, at / 256) };
+            w.* = .{ .saved = st, .pages = try hooks.holdBlob(pool.gpa, pool, (at + 255) / 256) };
             return w;
         }
         fn drop(ptr: *anyopaque, saved: pc.Saved) void {
@@ -510,6 +559,58 @@ test "TF_KV_SHARE's disk tier written behind: the eviction returns at once, its 
     // a second eviction left in flight: closing writes it, then gives every page back
     try testing.expect(x.store.tree.evictLeaf());
     try testing.expect(r.behind.?.busy());
+    x.close();
+    try testing.expect(f.pool.idle() and f.pool.available() == 8);
+}
+
+test "TENSORFOLD_PREEMPT_TURN: a park record holds the stream's pages until copied out, then reads back into new pages byte for byte, its partial last page too" {
+    const a = testing.allocator;
+    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
+    defer f.pool.deinit();
+    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    const p = f.prompts.?;
+    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
+    const r = x.disk.?;
+    var tokens: [301]u32 = undefined;
+    for (&tokens, 0..) |*tk, i| tk.* = @intCast(2000 + i);
+    var lease: kv.Lease = .{};
+    try f.pool.promise(&lease, 2);
+    try f.pool.cover(&lease, 2, null);
+    for (lease.ids.items, 0..) |id, k| for (&f.mem[id], 0..) |*b, i| {
+        b.* = @truncate(i * 29 + k * 3 + 1);
+    };
+    const before = f.mem;
+    const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
+    // without the writer thread a park is refused, its snapshot dropped, nothing held
+    try testing.expectError(error.RowsSync, p.vtable.park.?(p.ctx, .{ .serial = 9, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = try Paged.snap_save(&f, null, 300), .pages = lease.ids.items }));
+    try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1
+    const saved = try Paged.snap_save(&f, null, 300);
+    const want = @as(*Paged.State, @ptrCast(@alignCast(saved))).own;
+    try p.vtable.park.?(p.ctx, .{ .serial = 1, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = saved, .pages = lease.ids.items });
+    f.pool.finish(&lease); // the lane closes: its pages stay held for the copy, neither free nor eviction's
+    try testing.expectEqual(@as(usize, 6), f.pool.available());
+    try testing.expectEqual(@as(usize, 0), f.pool.reclaimable());
+    try testing.expect(p.vtable.parking.?(p.ctx));
+    try testing.expectError(error.Pending, p.vtable.unpark.?(p.ctx, 1));
+    while (rows.park.phase(r, 1).? == .writing) if (!rows.behind.pump(r)) rows.write.io.nap();
+    try testing.expectEqual(rows.park.Phase.ready, rows.park.phase(r, 1).?);
+    try testing.expect(!p.vtable.parking.?(p.ctx));
+    try testing.expectEqual(@as(usize, 8), f.pool.available());
+    for (ids) |id| @memset(&f.mem[id], 0xee); // the pages reused by another stream meanwhile
+    const back = try p.vtable.unpark.?(p.ctx, 1);
+    try testing.expectEqual(@as(usize, 2), back.pages.len);
+    try testing.expectEqualSlices(u8, &want, &@as(*Paged.State, @ptrCast(@alignCast(back.saved))).own);
+    try testing.expectEqualSlices(u8, &before[ids[0]], &f.mem[back.pages[0]]);
+    try testing.expectEqualSlices(u8, before[ids[1]][0 .. 44 * Paged.row], f.mem[back.pages[1]][0 .. 44 * Paged.row]); // rows 256..300
+    for (back.pages) |id| f.pool.release(id);
+    f.pool.gpa.free(back.pages);
+    Paged.snap_drop(&f, back.saved);
+    p.vtable.drop_park.?(p.ctx, 1);
+    try testing.expectEqual(@as(?rows.park.Phase, null), rows.park.phase(r, 1));
     x.close();
     try testing.expect(f.pool.idle() and f.pool.available() == 8);
 }

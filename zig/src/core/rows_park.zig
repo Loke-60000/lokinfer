@@ -90,6 +90,12 @@ pub fn readAhead(r: *Rows, serial: u64) bool {
     return f.startOf(r, s) != null;
 }
 
+/// Whether record `serial`'s read ahead is still going.
+pub fn reading(r: *Rows, serial: u64) bool {
+    const f = r.fetch orelse return false;
+    return f.pending(name(r, serial));
+}
+
 /// Record `serial` read into a new kept state of the family (its read ahead used when it is in).
 pub fn read(r: *Rows, serial: u64) !pc.Saved {
     const rec = r.parks.getPtr(serial) orelse return error.UnknownPark;

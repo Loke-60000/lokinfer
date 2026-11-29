@@ -100,6 +100,8 @@ pub fn yieldTurn(h: *LaneHost) void {
     if (!on(h)) return;
     const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
     if (now < h.turns.retry_ns) return;
+    const b = h.core.backend;
+    if (b.vtable.park_busy) |busy| if (busy(b.ptr)) return; // the last park's memory is not back yet: the waiter takes it
     h.lock();
     const waits = waiting(h);
     h.unlock();
@@ -146,6 +148,12 @@ fn park(h: *LaneHost, job: *Job, now: i96) void {
     if (!h.core.detach(s)) return;
     const b = h.core.backend;
     b.vtable.park.?(b.ptr, s) catch |e| {
+        if (e == error.Pending) { // not at a point it can park yet: back in the rounds, asked again next turn
+            h.core.adopt(s) catch {
+                _ = h.drop(job, "out of memory");
+            };
+            return;
+        }
         h.turns.refused += 1;
         h.turns.retry_ns = now + retry_ns;
         std.log.warn("preemption: a stream could not park ({s}): requests queue as before for {d} s", .{ @errorName(e), @divTrunc(retry_ns, std.time.ns_per_s) });

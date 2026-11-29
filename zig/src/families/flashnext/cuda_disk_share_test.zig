@@ -73,6 +73,9 @@ const Fixture = struct {
     const base = 0x4000_0000;
 
     fn seq(f: *Fixture, d: *const cuda.Driver) prompt.Seq {
+        return f.seqAt(d, 256);
+    }
+    fn seqAt(f: *Fixture, d: *const cuda.Driver, fed: usize) prompt.Seq {
         for (&f.conv, &f.states, 0..) |*cv, *st, i| {
             cv.* = .{ .d = d, .ptr = 0x10000 + i * 0x100000, .len = 0, .borrowed = true };
             st.* = .{ .d = d, .ptr = 0x2000_0000 + i * 0x400000, .len = 0, .borrowed = true };
@@ -81,7 +84,7 @@ const Fixture = struct {
         for (std.enums.values(pages.Part), 0..) |part, i| for (&f.kv[i], 0..) |*v, layer| {
             v.* = .{ .d = d, .ptr = p.at(layer, part), .len = 0, .borrowed = true };
         };
-        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = p, .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = 256, .logits = &.{}, .cap = 300, .kv = f.format };
+        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = p, .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = fed, .logits = &.{}, .cap = 300, .kv = f.format };
     }
     fn paged(f: *Fixture, d: *const cuda.Driver) pages.Paged {
         return .{ .base = base, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false, .kv = f.format };
@@ -89,10 +92,14 @@ const Fixture = struct {
 };
 
 test "TF_KV_SHARE disk image: a paged state's every image byte is the byte a copy store's state at 256 holds" {
-    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv);
+    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv, 256);
 }
 
-fn sameImage(kv: Kv) !void {
+test "TENSORFOLD_PREEMPT_TURN disk image: a parked stream's state off a page edge (200 of 256 rows) reads its partial last page byte for byte" {
+    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv, 200);
+}
+
+fn sameImage(kv: Kv, at: usize) !void {
     const a = t.allocator;
     defer {
         Record.copies.deinit(a);
@@ -101,7 +108,7 @@ fn sameImage(kv: Kv) !void {
     var d = Record.driver();
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
     var f: Fixture = .{ .conv = undefined, .states = undefined, .kv = undefined, .format = kv };
-    var seq = f.seq(&d);
+    var seq = f.seqAt(&d, at);
     const full = try snap.save(a, &d, stream, &seq, null);
     defer snap.drop(a, stream, full);
     const copied = try a.dupe([3]u64, Record.copies.items); // the copy store's state: its buffer from the sequence
@@ -114,7 +121,7 @@ fn sameImage(kv: Kv) !void {
     // the image's ranges past the words: a conv window's start, the conv and state seam, every row part, the tail
     var parts: std.ArrayList(rows.image.Part) = .empty;
     defer parts.deinit(a);
-    try disk.partsOfKv(kv, 256, null, &parts, a);
+    try disk.partsOfKv(kv, @intCast(at), null, &parts, a);
     const conv = parts.items[1].bytes;
     const rows_at = 32 + conv + parts.items[2].bytes;
     var rows_len: u64 = 0;

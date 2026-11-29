@@ -72,7 +72,7 @@ const Pool = struct {
 };
 
 /// `turn` 0: off. `pool`: rows the fake pool holds (null: lanes alone bound the streams).
-const Options = struct { lanes: u32 = 1, turn: u32 = 0, drafted: bool = false, pool: ?usize = null };
+const Options = struct { lanes: u32 = 1, turn: u32 = 0, drafted: bool = false, pool: ?usize = null, busy: usize = 0 };
 
 const Rig = struct {
     cfg: lanes.Config,
@@ -90,7 +90,7 @@ const Rig = struct {
             try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true }, 16, 15)
         else
             try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
-        r.target = .{ .gpa = gpa };
+        r.target = .{ .gpa = gpa, .busy_parks = o.busy };
         r.clock = .{};
         r.stopped = false;
         r.core = lanes.Engine.init(gpa, &r.cfg, r.target.parking(), r.clock.clock());
@@ -338,4 +338,14 @@ test "turns: status counts a parked request as parked, not running, and every re
         std.Io.sleep(io, .fromMicroseconds(200), .awake) catch {};
     }
     try std.testing.expect(saw_parked);
+}
+
+test "turns: while a park's memory is still being copied out, no other stream parks; every reply is still exact" {
+    var readers: [n]Reader = @splat(.{});
+    defer freeReaders(&readers);
+    var rig: Rig = undefined;
+    try crowd(&rig, .{ .lanes = 2, .turn = 24, .busy = 3 }, &readers);
+    defer rig.deinit();
+    try std.testing.expect(rig.target.busy_asked > 0); // the scheduler asked and waited
+    try std.testing.expect(rig.turns().parks >= n);
 }

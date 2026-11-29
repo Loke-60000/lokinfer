@@ -628,3 +628,33 @@ test {
     _ = @import("kv_pool_notify_test.zig");
     _ = @import("kv_reclaim_test.zig");
 }
+
+test "a page a park holds while it is copied out is neither free nor eviction's, and is the store's again once released" {
+    var pool = try Pool.init(std.testing.allocator, 8, 4096);
+    defer pool.deinit();
+    var ids: [3]u32 = undefined;
+    try std.testing.expect(pool.hold(&ids)); // the store's idle pages: eviction frees them
+    const Store = struct {
+        ids: []const u32,
+        fn call(_: *anyopaque, _: usize) bool {
+            return false;
+        }
+        fn frees(ctx: *anyopaque, out: []bool) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            for (s.ids) |id| out[id] = true;
+        }
+    };
+    var store: Store = .{ .ids = &ids };
+    try pool.joinReclaim(.{ .ctx = &store, .call = Store.call, .frees = Store.frees });
+    try std.testing.expectEqual(@as(usize, 3), pool.reclaimable());
+    pool.retain(ids[0]); // a parked stream's record holds it until its bytes are copied out
+    try std.testing.expectEqual(@as(usize, 2), pool.reclaimable());
+    try std.testing.expectEqual(@as(usize, 5), pool.available());
+    try std.testing.expect(!pool.fits(8));
+    pool.release(ids[0]); // copied out: the store's alone again
+    try std.testing.expectEqual(@as(usize, 3), pool.reclaimable());
+    try std.testing.expect(pool.fits(8));
+    pool.leaveReclaim(&store);
+    for (ids) |id| pool.release(id);
+    try std.testing.expect(pool.idle());
+}

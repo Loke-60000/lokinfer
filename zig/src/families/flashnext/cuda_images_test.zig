@@ -65,6 +65,8 @@ fn run(comptime Cuda: type, comptime open: anytype, comptime drop: anytype, draf
     self.vision = &v;
     self.lanes = .empty;
     self.parts = .{};
+    self.kv = .{};
+    self.parked = .empty;
     defer {
         var it = self.lanes.valueIterator();
         while (it.next()) |l| drop(&self, l);
@@ -156,6 +158,8 @@ fn release(comptime Cuda: type, comptime open: anytype) !void {
     self.vision = null;
     self.lanes = .empty;
     self.parts = .{};
+    self.kv = .{};
+    self.parked = .empty;
     defer self.lanes.deinit(a);
     var s = try lanes.Stream.init(a, .{ .id = "release", .prompt = &.{ 1, 2, 3 }, .max_new = 1 });
     defer s.deinit(a);

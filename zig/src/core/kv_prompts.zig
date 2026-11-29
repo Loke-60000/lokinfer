@@ -44,7 +44,21 @@ pub const Prompts = struct {
         /// One log line after a prompt pass: where it resumed and how many states it kept.
         report: *const fn (ctx: *anyopaque, prompt: usize, from: u32, kept: u64) void,
         free: *const fn (ctx: *anyopaque, marks: []const u32) void,
+        /// TENSORFOLD_PREEMPT_TURN: a decoding stream's state at `at` (its snapshot `saved`, taken over even on an
+        /// error, and its rows on `pages`, held once more until copied out) written behind as park record `serial`.
+        park: ?*const fn (ctx: *anyopaque, p: Park) anyerror!void = null,
+        /// Park record `serial` read back: its snapshot and the pool pages its rows are on (held for the caller, the
+        /// slice the pool's allocator's). error.Pending: not written or read ahead yet; error.LaneMemory: no pages now.
+        unpark: ?*const fn (ctx: *anyopaque, serial: u64) anyerror!PagedState = null,
+        /// Park record `serial` gone (its stream ended, or a later record replaced it).
+        drop_park: ?*const fn (ctx: *anyopaque, serial: u64) void = null,
+        /// Whether a park's pages are still held while it is copied out: they come back soon, so no other park goes.
+        parking: ?*const fn (ctx: *anyopaque) bool = null,
     };
+
+    /// A parked stream's state as the store writes it: the tokens it is named by (its position plus the lookahead),
+    /// which rows were decoded, its snapshot and its pages in token order.
+    pub const Park = struct { serial: u64, tokens: []const u32, spans: []const [2]u32, at: u32, saved: *anyopaque, pages: []const u32 };
 
     pub fn begin(p: Prompts, q: Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) !Plan {
         return p.vtable.begin(p.ctx, q, history_len, shared, owner, adopt);

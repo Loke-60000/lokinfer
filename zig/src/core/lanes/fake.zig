@@ -100,6 +100,9 @@ pub const Fake = struct {
     unpark_rows: u64 = 0, // rows unparks read back
     fail_parks: usize = 0, // the next this many parks fail with error.DiskFull, as a full disk does
     pending_unparks: usize = 0, // the next this many unparks answer error.Pending, as a read still in flight does
+    busy_parks: usize = 0, // after each park, park_busy answers true this many times, as a copy out still going does
+    busy_left: usize = 0,
+    busy_asked: usize = 0, // park_busy calls that answered true
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -124,7 +127,7 @@ pub const Fake = struct {
 
     /// The target whose streams may park on its fake disk and come back (TENSORFOLD_PREEMPT_TURN).
     pub fn parking(x: *Fake) be.Backend {
-        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park, .unpark = unpark }, .chunk_invariant = true };
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park, .unpark = unpark, .park_busy = parkBusy }, .chunk_invariant = true };
     }
 
     /// The same target taking several prompts in one pass (`prefill_many`).
@@ -586,10 +589,19 @@ fn park(ptr: *anyopaque, s: *Stream) anyerror!void {
     try r.rows.appendSlice(x.gpa, l.history.items[old..]);
     x.park_rows += l.history.items.len - old;
     x.park_states += 1;
+    x.busy_left = x.busy_parks;
     r.parked = true;
     var kv = x.lanes.fetchRemove(s).?;
     Fake.freeLane(x.gpa, &kv.value);
     if (x.reserve) |res| res.give(res.ctx, s);
+}
+
+fn parkBusy(ptr: *anyopaque) bool {
+    const x: *Fake = @ptrCast(@alignCast(ptr));
+    if (x.busy_left == 0) return false;
+    x.busy_left -= 1;
+    x.busy_asked += 1;
+    return true;
 }
 
 /// A new lane whose rows are read back from the record alone (the parked lane's memory is gone).

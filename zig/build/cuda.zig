@@ -573,6 +573,13 @@ fn flashnextChecks(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     const prompt_count = opts.flashnext_count;
     if (embed_model != null and embed_kernels != null and prompt_ids != null) prompt_run.addArgs(&.{ embed_model.?, embed_kernels.?, prompt_ids.?, prompt_count });
     b.step("flashnext-prompt", "Run one Flash Next prompt on the captured CUDA kernels").dependOn(&prompt_run.step);
+    // not installed: a pool lane parked through its disk image and returned on the device, no model needed
+    const park_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_park_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    park_check.addImport("cuda", cuda);
+    park_check.addImport("core", core);
+    park_check.addImport("flashnext", flashnext);
+    park_check.addImport("engine_api", api);
+    b.step("flashnext-park-gpu", "Park a Flash Next pool lane through its disk image and return it on the GPU: every byte the same").dependOn(&b.addRunArtifact(b.addExecutable(.{ .name = "flashnext-park-gpu", .root_module = park_check })).step);
     // not installed: our own glue against a captured set on one loaded engine (scores of every prompt row, replies)
     const compare_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_compare_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     compare_check.addImport("cuda", cuda);

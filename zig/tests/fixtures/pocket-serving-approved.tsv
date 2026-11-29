@@ -6,9 +6,9 @@ zig/src/families/flashnext/cuda_batch.zig	834124ef68abd4c634d856cfc29a6bd762c6f4
 zig/src/families/flashnext/cuda_batch_state.zig	4a10710b644f995c1f202dda94ef0479accf4e157dd03974b21d7c6940748444	0	1.1.2 increments 235 (#1046), 236 (#1046), 237 (#1046), 238 (#1046), 239 (#1046), 240 (#1046), 242 (#1046), 244 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0006,patch 0007,TF_KV_SHARE
 zig/src/families/flashnext/cuda_config.zig	fd2b9e11dbf9265fb95abdc22f39154416b8b2f379489bb1a6df88901a3f8c41	0
 zig/src/families/flashnext/cuda_glue.zig	664c4f859225d9d926ffaf7dc6029290c633b2970b8cebd2a1d2789f3a78b16c	0	1.1.2 increments 235 (#1046), 237 (#1046), 239 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0009,patch 0011
-zig/src/families/flashnext/cuda_lanes.zig	b869167332b4a859388f7a818a194757188b52bd9cdb6dd678f4e7317b99779b	0	1.1.2 increments 158 (#1062), 162, 248 (#1046); approved 20 Oct 2026; Lokinfer fork: decision scores run in steps beside decoding streams,patch 0003,patch 0006,patch 0007,patch 0010,patch 0011,TF_KV_SHARE,TF_KV_SHARE below_page
+zig/src/families/flashnext/cuda_lanes.zig	07fa3c8d37acaa5f3e2d69536e1485e831111907772e534d935da66fd6b79db1	0	1.1.2 increments 158 (#1062), 162, 248 (#1046); approved 20 Oct 2026; Lokinfer fork: decision scores run in steps beside decoding streams,patch 0003,patch 0006,patch 0007,patch 0010,patch 0011,TF_KV_SHARE,TF_KV_SHARE below_page,TENSORFOLD_PREEMPT_TURN park and return
 zig/src/families/flashnext/cuda_lanes_load.zig	0656bb9bd33bead6c3ed011d6cd529d303887c75eb8ac76f2bdd2a3a73d52a2e	0	1.1.2 increments 242 (#1046), 248 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0006,patch 0007,patch 0009,patch 0010,patch 0011,TF_KV_SHARE
-zig/src/families/flashnext/cuda_launch.zig	18ce7897140e87b821f40534fa8dd758d0ad5c9ec36b6bfc49ac4ffd51ec7587	0	1.1.2 increments 235 (#1046), 237 (#1046), 243 (#1046), 245 (#1046), 250 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0010
+zig/src/families/flashnext/cuda_launch.zig	811318cf27a42df282fcce651e9d182d3151207db57519b377ab5c1ce6d47f71	0	1.1.2 increments 235 (#1046), 237 (#1046), 243 (#1046), 245 (#1046), 250 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0010,TENSORFOLD_PREEMPT_TURN park and return
 zig/src/families/flashnext/cuda_prompt.zig	c40f7d416f3b26ecbbd3a2538588a493c19d2b43a53a413e376cd4df1607b104	0	1.1.2 increments 242 (#1046), 248 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0006,patch 0007,patch 0009,patch 0011
 zig/src/families/flashnext/cuda_prompt_load.zig	da6d105625c5385e7927d05c6062cdcb32ae1603b4f2a63ece662e298c00286c	0
 zig/kernels/cuda/ck_lane.cu	913a0df7bef408ed561c657de74356b3fcb67e328552d6b2b18d4d77df1252d3	0	commits c0a58fd30; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
@@ -49,7 +49,7 @@ zig/src/cuda/tp_watch.zig	3525ef0340e35bf2f626587e63fb2be4e093a01d91631a65b94022
 zig/src/families/flashnext/cuda_attn.zig	eb351a8a3f30e0014c34393e8f63791b8fc611710a5bdca06aeecb2955a6c152	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
 zig/src/families/flashnext/cuda_collective.zig	d456cc58f3d81f38d88ce5bbe4aef90ff0590511907a01c4351d4c2626cadf0a	0	1.1.2 increments 155; approved 20 Oct 2026
 zig/src/families/flashnext/cuda_embed_main.zig	2b596788cccd420368fe803676e8ad45a4f0bf7a115a6cd8cbde9151cbf1e597	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
-zig/src/families/flashnext/cuda_lanes_restore_test.zig	e60eaf1bbe538ca04824ec980af4c918ec32a4ed0ef28e3d65ead47d18c95cdb	0	1.1.2 increments 175 (#1034); approved 20 Oct 2026; Lokinfer fork: patch 0009
+zig/src/families/flashnext/cuda_lanes_restore_test.zig	f23ba53ef832bf1d1d01a18c0c4573072c285cdb870371f55ca4a0f44f5f6871	0	1.1.2 increments 175 (#1034); approved 20 Oct 2026; Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
 zig/src/families/flashnext/cuda_mix.zig	631ca986ab3a56cb55c51b1def31b0598a75cdfe4f85663019cfbc611301128c	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
 zig/src/families/flashnext/cuda_mtp.zig	03f21e7c5b0375b07755c7e2b2a1e51ee4ca57ff132f6161a1fb3675df1dcf39	0	1.1.2 increments 158 (#1062), 162, 240 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0010,TF_FLASHNEXT_DRAFT_VOCAB
 zig/src/families/flashnext/cuda_mtp_check.zig	a91bae9a4f774c71162e16d123ebac5fe69c61236a798c1559fc8be41ba5a245	0	1.1.2 increments 158 (#1062); approved 20 Oct 2026
@@ -63,8 +63,8 @@ zig/src/families/flashnext/cuda_rank_wire.zig	d4de46419b4c9e927993087d9fa1445fff
 zig/kernels/cuda/qmmf.cu	75bf5c43ece181b7b7b99d8988fc3b05811eddcd2b59ad51f8f76bc1cfab5480	0	Lokinfer fork: patch 0004
 zig/src/cuda/qmmf.zig	f2c7c879c35c4346390be9c19c0872acfcefb5e2c9ab358a7120ccaee87f45b3	0	Lokinfer fork: patch 0004
 zig/src/families/flashnext/cuda_images.zig	55a4416ab5fa2c1f61953495715575c5b66bf22b199a7b03ef18d009f2054d26	0	Lokinfer fork: patch 0003,patch 0005,patch 0009
-zig/src/families/flashnext/cuda_images_test.zig	3727b1502023dc06a43c61a1c82c9269550b17cf38267341c96c4d50c947055d	0	Lokinfer fork: patch 0009
-zig/src/families/flashnext/cuda_lanes_admission_test.zig	61c6d3647e8171905f106dc8d5b47beacb63520796fe2019992c68a620d04a2e	0	Lokinfer fork: patch 0009
+zig/src/families/flashnext/cuda_images_test.zig	5950a108a01dbd26cedb64aa3765b766f47068879d3875a5f0a2deed1b64e2a6	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
+zig/src/families/flashnext/cuda_lanes_admission_test.zig	82e0aa33bcf517cff884d6bc55fadf0a0460c406c1d333f29b3a68152fe04434	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
 zig/src/families/flashnext/cuda_media.zig	3bce7d7bc95b14bb4b6a1457cbfecc35a1f684537b8b8264e2fcc320bbef3c02	0	Lokinfer fork: patch 0003,patch 0009
 zig/src/families/flashnext/cuda_mtp_draft.zig	405d475ed3dfa7f4c6ea7e121cfc924782b52e5dc31b4da9aceb2c51e449cb64	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011
 zig/src/families/flashnext/cuda_snap.zig	efea610cd1c22928be043eaa86b2bbcd14d89c91c03781cb67514a5c9f7695c2	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011,TF_KV_SHARE

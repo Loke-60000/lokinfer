@@ -79,7 +79,7 @@ pub fn Namespace(comptime Tri: type) type {
         };
         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
         /// The MTP head cache's format for a drafting stream of `cap` positions (cuda_mtp_draft.zig headFormat).
-        fn headKv(self: *const Cuda, cap: usize) @import("cuda_kv.zig").Kv {
+        pub fn headKv(self: *const Cuda, cap: usize) @import("cuda_kv.zig").Kv {
             const window = @min(self.context + mtp.max_rows, prompt.max_tokens);
             return mtp.headFormat(self.engine.kv, cap, window, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
         }
@@ -158,7 +158,7 @@ pub fn Namespace(comptime Tri: type) type {
         pub const explains_open = true;
 
         /// A stream's caches; with the head, its cache, a window's buffers and the drafts it holds for the next round.
-        const Lane = struct {
+        pub const Lane = struct {
             seq: prompt.Seq,
             draft: ?mtp.Draft = null,
             chain: mtp.Chain = .{},
@@ -176,7 +176,15 @@ pub fn Namespace(comptime Tri: type) type {
             marks: []const u32 = &.{},
             keeps: bool = false,
             kept: u32 = 0,
+            /// TENSORFOLD_PREEMPT_TURN: the park record it came back from, kept until a later one is written (its
+            /// blocks then need no second write).
+            record: ?u64 = null,
         };
+
+        /// A parked stream: its record, the one before it (dropped once this one is read back), and the head's
+        /// entries, which come back on its pages.
+        pub const Parked = struct { serial: u64, prev: ?u64, head_len: usize };
+        const parks = @import("cuda_lanes_park.zig").Park(@This());
 
         const Parts = @import("cuda_lane_parts.zig").Parts;
         const seq_parts = @import("cuda_seq_parts.zig");
@@ -208,6 +216,8 @@ pub fn Namespace(comptime Tri: type) type {
             /// --slide: the pocket's layout, from config.json at load.
             lay: living.Layout = undefined,
             kv: kvl.State = .{},
+            parked: std.AutoHashMapUnmanaged(*lanes.Stream, Parked) = .empty, // TENSORFOLD_PREEMPT_TURN
+            next_park: u64 = 1,
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -255,6 +265,9 @@ pub fn Namespace(comptime Tri: type) type {
                     .score_step = @import("cuda_score.zig").Hook(Cuda, Tri).stepCall,
                     .score_drop = @import("cuda_score.zig").Hook(Cuda, Tri).dropCall,
                     .first_masked = firstMaskedFn,
+                    .park = parks.park,
+                    .unpark = parks.unpark,
+                    .park_busy = parks.busy,
                 };
                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
@@ -442,6 +455,7 @@ pub fn Namespace(comptime Tri: type) type {
             var it = own.lanes.valueIterator();
             while (it.next()) |l| dropLane(own, l);
             own.lanes.deinit(own.gpa);
+            own.parked.deinit(own.gpa); // their records went with the store's disk tier
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
             own.logits.free();
@@ -456,7 +470,7 @@ pub fn Namespace(comptime Tri: type) type {
             own.gpa.destroy(own);
         }
 
-        fn dropLane(self: *Cuda, l: *Lane) void {
+        pub fn dropLane(self: *Cuda, l: *Lane) void {
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
             snaps.dropPrepared(self, l);
             self.gpa.free(l.marks);
@@ -636,6 +650,7 @@ pub fn Namespace(comptime Tri: type) type {
 
         fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
             const self = of(ptr);
+            parks.released(self, s); // its park records go with it
             if (self.lanes.fetchRemove(s)) |kv| {
                 var l = kv.value;
                 // its rounds drain first, or the process ends: a failed wait never frees what the GPU may still use

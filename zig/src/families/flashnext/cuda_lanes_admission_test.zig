@@ -41,6 +41,7 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
             r.self.lanes = .empty;
             r.self.parts = .{};
             r.self.kv = .{};
+            r.self.parked = .empty;
         }
 
         fn deinit(r: *@This()) void {

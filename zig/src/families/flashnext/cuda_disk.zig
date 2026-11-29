@@ -180,10 +180,11 @@ pub fn SharedKept(comptime F: type) type {
             try copyPaged(c.engine.driver, c.stream, @ptrCast(@alignCast(w.saved)), pagesOf(c, w.pages), ranges, @constCast(in), false);
         }
 
+        /// The pages a state of `at` rows is on: the store's states end at a page edge, a parked stream's anywhere (its
+        /// last page partly filled, those rows in the state's own file).
         fn pageCount(c: *const F.Cuda, at: u32) !usize {
             const tokens = c.kv.pool.?.layout.page_tokens;
-            if (at % tokens != 0) return error.SnapshotSize; // the store keeps whole pages: a state at a page edge
-            return at / tokens;
+            return (at + tokens - 1) / tokens;
         }
 
         /// A paged snapshot for `at` tokens and pool pages the disk tier holds for its rows, filled by `scatter`.
@@ -257,7 +258,7 @@ pub const Pages = struct {
 /// DeltaNet pieces and the tail in `st`'s buffer and each row on its page, a page's run of a part's rows a copy.
 pub fn copyPaged(d: *const cuda.Driver, stream: cuda.Stream, st: *snap.Snap, p: Pages, ranges: []const rows.image.Range, host: []u8, out: bool) !void {
     errdefer cuda.completion.drain(d, stream, "a failed kept-state copy did not drain");
-    if (!st.paged or p.ids.len * p.tokens != st.at) return error.BadKeptRange;
+    if (!st.paged or p.ids.len != (st.at + p.tokens - 1) / p.tokens) return error.BadKeptRange; // a partial last page too
     var list: [8 + 4 * (sh.attn + 1)]rows.image.Part = undefined;
     var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&list));
     var parts: std.ArrayList(rows.image.Part) = try .initCapacity(fba.allocator(), list.len);

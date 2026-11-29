@@ -190,6 +190,8 @@ pub const Backend = struct {
         /// A parked stream's caches back in a lane, bit for bit as they left (`cache_len` and `pending` unchanged).
         /// error.LaneMemory: no room yet; error.Pending: its read is not in yet. Both leave it parked.
         unpark: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
+        /// Whether a park still holds memory while its caches are copied out: it comes back soon, so no other park.
+        park_busy: ?*const fn (ptr: *anyopaque) bool = null,
         /// A prompt in pieces between rounds (`Rounds`) instead of `prefill`: begin, pieces, finish; null: whole only.
         begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
         piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,
