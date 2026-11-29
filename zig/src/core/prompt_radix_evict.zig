@@ -96,12 +96,8 @@ const Parts = struct {
         if (p.frees(e) and (p.best == null or worse(e, p.best.?.entry()))) p.best = f;
     }
 
-    /// Whether `e` has a part or tail page only the store holds.
     fn frees(p: *const Parts, e: *const Entry) bool {
-        const pages = p.t.pages;
-        for (e.parts) |part| for (part.ids) |id| if (pages.vtable.holders(pages.ptr, id) == 1) return true;
-        if (e.tail) |tl| for (tl.ids) |id| if (pages.vtable.holders(pages.ptr, id) == 1) return true;
-        return false;
+        return p.t.soleHeld(e);
     }
 };
 

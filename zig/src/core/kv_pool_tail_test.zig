@@ -64,13 +64,17 @@ const World = struct {
         const rules: radix.Rules = .{ .page = 4, .lookahead = 0, .min_gap = 1, .min_prompt = 0 };
         w.store = try radix.Store.initGroups(testing.allocator, w.f.snapshots(), radix.pagesOf(Pool, &w.pool, page_bytes), rules, .{ .legacy = false, .tails = true }, w.f.hooks());
         w.store.limit(.{ .pages = pages, .snaps = 4 });
-        try w.pool.joinReclaim(.{ .ctx = &w.store, .call = reclaim });
+        try w.pool.joinReclaim(.{ .ctx = &w.store, .call = reclaim, .frees = frees });
     }
     fn deinit(w: *World) void {
         w.pool.leaveReclaim(&w.store);
         w.store.deinit();
         expect(w.pool.idle() and w.pool.available() == w.pool.total()) catch @panic("pages left after close");
         w.pool.deinit();
+    }
+    fn frees(ctx: *anyopaque, out: []bool) void {
+        const s: *radix.Store = @ptrCast(@alignCast(ctx));
+        s.frees(out);
     }
     fn reclaim(ctx: *anyopaque, want: usize) bool {
         const s: *radix.Store = @ptrCast(@alignCast(ctx));

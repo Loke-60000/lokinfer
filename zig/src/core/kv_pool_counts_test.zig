@@ -14,7 +14,7 @@ fn scan(p: *const kv.Pool) !void {
         if (r == 0) free += 1;
         if (r > l) kept += 1;
         if (l != 0) leased += 1;
-        if (r == 1 and l == 0) reclaimable += 1;
+        if (r == 1 and l == 0 and p.reclaims.n > 0) reclaimable += 1; // with no store, no eviction frees it
         var listed: usize = 0;
         for (p.free[0..p.nfree]) |f| if (f == id) {
             listed += 1;
@@ -27,6 +27,11 @@ fn scan(p: *const kv.Pool) !void {
     try equal(reclaimable, p.reclaimable());
     for (0..p.total() + 2) |need| try equal(free - p.promised + reclaimable >= need, p.fits(need));
     try equal(p.promised == 0 and leased == 0 and free + kept == p.total(), p.idle());
+}
+
+/// A store in the reclaim chain that names no pages (Reclaim.frees null): every page held alone counts.
+fn never(_: *anyopaque, _: usize) bool {
+    return false;
 }
 
 test "page accounting: overlapping cache and multiple lease holders count unique pages" {
@@ -55,6 +60,9 @@ test "page accounting: overlapping cache and multiple lease holders count unique
     try scan(&p);
     p.finish(&a);
     try scan(&p);
+    try equal(@as(usize, 0), p.reclaimable()); // no store to evict it
+    var store: u8 = 0;
+    try p.joinReclaim(.{ .ctx = &store, .call = never });
     try equal(@as(usize, 1), p.reclaimable());
     p.retain(id);
     try scan(&p);

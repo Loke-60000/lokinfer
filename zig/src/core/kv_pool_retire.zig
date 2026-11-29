@@ -120,13 +120,9 @@ fn clear(p: *Pool, id: u32) void {
     if (i < r.marked.items.len) r.slots.getPtr(r.marked.items[i]).?.* = i;
 }
 
-/// Pages the store alone holds whose readers are not done: reclaiming them frees nothing until `settle`.
-pub fn waiting(p: *const Pool) usize {
-    const r = &p.retired;
-    var n: usize = 0;
-    for (r.marked.items, r.tokens.items) |id, reader|
-        n += @intFromBool(reader > r.settled and p.refs[id] == 1 and p.leased[id] == 0);
-    return n;
+/// Whether page `id`'s readers are not done: its last holder's release leaves it pending, not free.
+pub fn waits(p: *const Pool, id: usize) bool {
+    return p.retired.marked.items.len > 0 and p.retired.token(id) > p.retired.settled;
 }
 
 fn firstDue(p: *const Pool) ?usize {

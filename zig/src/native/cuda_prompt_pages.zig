@@ -136,8 +136,8 @@ pub const Adapter = struct {
         return of(ctx).store.reclaim(want);
     }
 
-    fn frees(ctx: *anyopaque, id: u32) bool {
-        return of(ctx).store.frees(id);
+    fn frees(ctx: *anyopaque, out: []bool) void {
+        of(ctx).store.frees(out);
     }
 
     fn begin(ctx: *anyopaque, q: hooks.Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) anyerror!hooks.Plan {

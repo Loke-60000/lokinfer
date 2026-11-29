@@ -187,6 +187,12 @@ pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
     spark(ptr).dropState(@ptrCast(@alignCast(saved)));
 }
 
+/// The pool pages a kept state's rings hold (TF_KV_SHARE), which snap_drop releases.
+pub fn snap_pages(_: *anyopaque, saved: *anyopaque) []const u32 {
+    const k: *const snap.Saved = @ptrCast(@alignCast(saved));
+    return k.blob;
+}
+
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.PastContext => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",

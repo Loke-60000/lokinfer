@@ -325,9 +325,11 @@ test "a promise that does not fit asks the store to reclaim first, and fails onl
     }
     p.finish(&a); // the store alone holds three pages
     try expectEqual(@as(usize, 1), p.available());
+    try expectEqual(@as(usize, 0), p.reclaimable()); // not in the chain yet: no eviction would free them
+    try expect(p.fits(1) and !p.fits(2));
+    try p.joinReclaim(.{ .ctx = &store, .call = Kept.call });
     try expectEqual(@as(usize, 3), p.reclaimable());
     try expect(p.fits(4) and !p.fits(5));
-    try p.joinReclaim(.{ .ctx = &store, .call = Kept.call });
     var b: Lease = .{};
     try std.testing.expectError(error.LaneMemory, p.promise(&b, 5));
     try expectEqual(@as(usize, 0), b.promised);
@@ -442,9 +444,9 @@ test "runFits counts only the pages a store's eviction frees: a disk read's held
             while (s.pool.available() < want) s.pool.release(s.held.pop() orelse return false);
             return true;
         }
-        fn frees(ctx: *anyopaque, id: u32) bool {
+        fn frees(ctx: *anyopaque, out: []bool) void {
             const s: *@This() = @ptrCast(@alignCast(ctx));
-            return std.mem.indexOfScalar(u32, s.held.items, id) != null;
+            for (s.held.items) |id| out[id] = true;
         }
     };
     var store: Tree = .{ .pool = &p };
@@ -458,6 +460,8 @@ test "runFits counts only the pages a store's eviction frees: a disk read's held
     try store.held.append(std.testing.allocator, 2);
     p.finish(&a); // free: 0; the tree's: 2; the read's: 1
     try expect(!p.runFits(2)); // no eviction frees page 1
+    try expectEqual(@as(usize, 1), p.reclaimable()); // nor does fits count it
+    try expect(p.fits(2) and !p.fits(3));
     var b: Lease = .{};
     try p.promise(&b, 2);
     try expectEqual(@as(?u32, null), p.claimRun(&b, 2));

@@ -14,7 +14,7 @@ fn scanned(p: *const kv.Pool) struct { census: kv.Census, reclaimable: usize } {
     for (p.refs, p.leased) |r, l| {
         kept += @intFromBool(r > l);
         leased += @intFromBool(l > 0);
-        reclaimable += @intFromBool(r == 1 and l == 0);
+        reclaimable += @intFromBool(r == 1 and l == 0 and p.reclaims.n > 0); // with no store, no eviction frees it
     }
     return .{ .census = .{ .total = p.total(), .free = p.nfree, .promised = p.promised, .kept = kept, .leased = leased }, .reclaimable = reclaimable };
 }

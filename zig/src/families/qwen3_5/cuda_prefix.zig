@@ -102,9 +102,9 @@ pub const Prefix = struct {
         return x.store.reclaim(want);
     }
 
-    fn frees(ctx: *anyopaque, id: u32) bool {
+    fn frees(ctx: *anyopaque, out: []bool) void {
         const x: *Prefix = @ptrCast(@alignCast(ctx));
-        return x.store.frees(id);
+        x.store.frees(out);
     }
 
     /// Before a pass: the deepest kept boundary (pages in `adopt`, state in `owner.pending`) and the marks to keep.

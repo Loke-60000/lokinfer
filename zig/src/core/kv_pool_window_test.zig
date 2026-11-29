@@ -17,7 +17,7 @@ const Seen = struct {
     }
 };
 
-/// Whether the pool's counts match a scan: free, pending, marked, waiting, leased, kept and the store's alone.
+/// Whether the pool's counts match a scan: free, pending, marked, leased, kept, and the store's alone past the waiting.
 fn exact(p: *const kv.Pool) bool {
     var free: usize = 0;
     var leased: usize = 0;
@@ -33,16 +33,16 @@ fn exact(p: *const kv.Pool) bool {
     for (r.pending.items) |id| if (p.refs[id] != 0 or r.token(id) <= r.settled) return false;
     var marks: usize = 0;
     var waits: usize = 0;
-    for (r.tokens.items, r.marked.items) |t, i| {
+    for (r.tokens.items, r.marked.items) |t, id| {
         marks += @intFromBool(t != 0);
-        waits += @intFromBool(t > r.settled and p.refs[i] == 1 and p.leased[i] == 0);
+        waits += @intFromBool(t > r.settled and p.refs[id] == 1 and p.leased[id] == 0);
     }
     for (r.marked.items, 0..) |id, i| if (r.token(id) == 0 or r.slots.get(id) != i) return false;
     if (r.slots.count() != r.tokens.items.len or r.tokens.items.len != r.marked.items.len) return false;
-    if (marks != r.marked.items.len or waits != kv.retirement.waiting(p)) return false;
+    if (marks != r.marked.items.len) return false;
     if (p.nfree < p.promised) return false;
     return free == p.nfree and
-        leased == p.nleased and kept == p.nkept and alone == p.nreclaimable;
+        leased == p.nleased and kept == p.nkept and (if (p.reclaims.n > 0) alone - waits else 0) == p.reclaimable(); // the store frees what it holds
 }
 
 /// A store that holds pages beside the leases, and lets one go when the pool asks.
@@ -167,6 +167,8 @@ test "a store page with readers pending is not reclaimable capacity; it is once 
     var l: kv.Lease = .{};
     try p.promise(&l, 1);
     const a = try p.take(&l);
+    var store: Store = .{};
+    try p.joinReclaim(.{ .ctx = &store, .call = Store.reclaim });
     p.retain(a); // the store
     try kv.retirement.retire(&p, &l, 0, 7);
     p.finish(&l);

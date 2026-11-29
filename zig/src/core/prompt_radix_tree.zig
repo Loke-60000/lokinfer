@@ -445,8 +445,8 @@ pub const Tree = struct {
         const e = n.entry orelse return;
         std.debug.assert(n.pins == 0); // a keep or a restore in progress
         t.spillOne(n);
+        n.entry = null; // out of the tree before its pages go: a release's notice may walk the tree (`frees`)
         t.dropEntry(e);
-        n.entry = null;
         t.snaps -= 1;
         t.counts.evicted += 1;
         t.prune(n);
@@ -529,12 +529,60 @@ pub const Tree = struct {
     }
 
     fn weakestLeaf(t: *const Tree, n: *Node, best: *?*Node) void {
-        // the root is a leaf only for its tails' pages (a state below the first page holds none: evicting it frees none)
-        const leaf = n.parent != null or for (n.tails.items) |e| {
+        if (isLeaf(n) and n.kids.items.len == 0 and n.pins == 0 and t.idle(n) and (best.* == null or lessValuable(n, best.*.?))) best.* = n;
+        for (n.kids.items) |k| t.weakestLeaf(k, best);
+    }
+
+    /// Sets `out[id]` for each page Store.reclaim's evictions free when they run to the end, and clears it for each
+    /// other page the tree's states hold. A state goes when partVictim takes it (`parts_first`, a part or tail page
+    /// the tree alone holds) or evictLeaf does (an unpinned leaf nobody else holds, once its kids went); a node goes
+    /// once its kids and states have, so an idle page above a running stream's or a pinned node never counts. A page
+    /// named twice is set only when every name of it goes: one pass sets, the next clears.
+    pub fn frees(t: *const Tree, out: []bool, parts_first: bool) void {
+        _ = t.mark(t.root, out, parts_first, true);
+        _ = t.mark(t.root, out, parts_first, false);
+    }
+
+    /// One pass of `frees` over `n` and below it, setting the names that go (`set`) or clearing the rest; whether
+    /// `n` leaves the tree.
+    fn mark(t: *const Tree, n: *const Node, out: []bool, parts_first: bool, set: bool) bool {
+        var kids = true;
+        for (n.kids.items) |k| kids = t.mark(k, out, parts_first, set) and kids;
+        const leaf = n.pins == 0 and kids and isLeaf(n) and t.idle(n);
+        var states = true;
+        if (n.entry) |*e| states = t.markState(e, n.pins == 0 and (leaf or (parts_first and t.soleHeld(e))), out, set) and states;
+        for (n.tails.items) |*e| states = t.markState(e, n.pins == 0 and (leaf or (parts_first and t.soleHeld(e))), out, set) and states;
+        // a prune takes it after an eviction at or below it; a bare leaf only evictLeaf takes (a failed keep's path)
+        const pruned = n.kids.items.len > 0 or n.entry != null or n.tails.items.len > 0;
+        const gone = n.pins == 0 and kids and states and (leaf or pruned);
+        for (n.pages) |id| flag(out, id, gone, set);
+        return gone;
+    }
+
+    fn markState(t: *const Tree, e: *const Entry, goes: bool, out: []bool, set: bool) bool {
+        for (e.parts) |part| for (part.ids) |id| flag(out, id, goes, set);
+        if (e.tail) |tl| for (tl.ids) |id| flag(out, id, goes, set);
+        if (e.saved) |saved| if (t.family.vtable.pages) |own| for (own(t.family.ptr, saved)) |id| flag(out, id, goes, set);
+        return goes;
+    }
+
+    fn flag(out: []bool, id: u32, goes: bool, set: bool) void {
+        if (goes == set) out[id] = set;
+    }
+
+    /// Whether `e` has a part or tail page the tree alone holds: partVictim's choice.
+    pub fn soleHeld(t: *const Tree, e: *const Entry) bool {
+        for (e.parts) |part| for (part.ids) |id| if (t.pages.vtable.holders(t.pages.ptr, id) == 1) return true;
+        if (e.tail) |tl| for (tl.ids) |id| if (t.pages.vtable.holders(t.pages.ptr, id) == 1) return true;
+        return false;
+    }
+
+    /// Whether `n` counts as a leaf once its kids are gone: any node but the root, which only for its tails' pages (a
+    /// state below the first page holds none: evicting it frees none).
+    fn isLeaf(n: *const Node) bool {
+        return n.parent != null or for (n.tails.items) |e| {
             if (e.tail.?.ids.len > 0) break true;
         } else false;
-        if (leaf and n.kids.items.len == 0 and n.pins == 0 and t.idle(n) and (best.* == null or lessValuable(n, best.*.?))) best.* = n;
-        for (n.kids.items) |k| t.weakestLeaf(k, best);
     }
 
     /// Evicts the least valuable leaf nobody holds; false when there is none.

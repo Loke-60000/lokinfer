@@ -75,6 +75,23 @@ const World = struct {
         return s.reclaim(want);
     }
 
+    fn frees(ctx: *anyopaque, out: []bool) void {
+        const s: *radix.Store = @ptrCast(@alignCast(ctx));
+        s.frees(out);
+    }
+
+    /// What the pool counts as reclaimable is exactly what eviction frees: a reclaim for `want` pages succeeds when
+    /// they fit, and frees every counted page, and no other, when they do not.
+    fn probe(w: *World, want: usize) !void {
+        const counted = w.pool.reclaimable();
+        const before = w.pool.available();
+        const fits = w.pool.fits(want);
+        try expectEqual(before + counted >= want, fits);
+        try expectEqual(fits, w.store.reclaim(want));
+        try expect(w.pool.available() <= before + counted); // no page it did not count
+        if (!fits) try expectEqual(before + counted, w.pool.available()); // and every page it counted
+    }
+
     /// A request as the backend admits it: resume, promise the rest of its need, cover it, keep at its marks.
     fn admit(w: *World, a: Allocator, prompt: []const u32, history: u32, max_new: u32) !void {
         var adopt: std.ArrayList(u32) = .empty;
@@ -84,7 +101,12 @@ const World = struct {
         errdefer w.pool.finish(&l);
         try w.pool.adopt(&l, adopt.items);
         const need = layout.need(prompt.len, max_new, 1);
-        try w.pool.promise(&l, need - adopt.items.len);
+        const fits = w.pool.fits(need - adopt.items.len);
+        w.pool.promise(&l, need - adopt.items.len) catch |e| {
+            try expect(!fits); // admission said no too
+            return e;
+        };
+        try expect(fits); // and never refused what it admitted
         try w.pool.cover(&l, need, w.table.table());
         for (plan.marks) |m| {
             var path: [64]u32 = undefined;
@@ -125,16 +147,15 @@ const World = struct {
         var zero: usize = 0;
         var kept: usize = 0;
         var mapped: usize = 0;
-        var reclaimable: usize = 0;
         for (refs[0..n], leased[0..n]) |r, l| {
             zero += @intFromBool(r == 0);
             kept += @intFromBool(r > l);
             mapped += @intFromBool(l > 0);
-            reclaimable += @intFromBool(r == 1 and l == 0);
         }
         try expectEqual(zero, w.pool.nfree);
         try expectEqual(kv.Census{ .total = n, .free = zero, .promised = promised, .kept = kept, .leased = mapped }, w.pool.census());
-        try expectEqual(reclaimable, w.pool.reclaimable());
+        const reclaimable = w.pool.reclaimable();
+        for (w.pool.marks, refs[0..n], leased[0..n]) |m, r, l| if (m) try expect(r == 1 and l == 0); // never a page in use
         for (0..n + 1) |need| try expectEqual(zero - promised + reclaimable >= need, w.pool.fits(need));
     }
 
@@ -156,7 +177,7 @@ fn run(w: *World, seed: u64, pages: usize) !void {
     w.* = .{ .gpa = gpa, .pool = try Pool.init(gpa, pages, layout.pageBytes()), .store = undefined, .family = family };
     w.store = try radix.Store.init(gpa, family.snapshots(), radix.pagesOf(Pool, &w.pool, w.pool.page_bytes), .{ .page = page, .min_gap = 8, .min_prompt = 0, .tail = true });
     w.store.limit(.{ .pages = pages / 2, .snaps = 4 });
-    try w.pool.joinReclaim(.{ .ctx = &w.store, .call = World.reclaim });
+    try w.pool.joinReclaim(.{ .ctx = &w.store, .call = World.reclaim, .frees = World.frees });
     var convs: [4][64]u32 = undefined;
     var lens: [4]u32 = @splat(0);
     for (&convs, 0..) |*c, k| for (c, 0..) |*t, i| {
@@ -181,7 +202,7 @@ fn run(w: *World, seed: u64, pages: usize) !void {
             },
             5...7 => if (w.streams.items.len > 0) w.end(rnd.uintLessThan(usize, w.streams.items.len)), // finish or cancel
             8 => w.store.limit(.{ .pages = rnd.uintLessThan(usize, pages), .snaps = rnd.uintLessThan(usize, 6) }),
-            else => _ = w.store.reclaim(rnd.uintLessThan(usize, pages)),
+            else => try w.probe(rnd.uintLessThan(usize, pages + 4)),
         }
         try w.check();
     }
@@ -285,4 +306,48 @@ test "a legacy save that reclaims pool pages while keeping onto a leaf with no e
     pool.leaveReclaim(&store);
     store.deinit();
     try expect(pool.idle() and pool.available() == pool.total());
+}
+
+test "an idle page above a running stream's path is not reclaimable: fits, a promise and a run's claim agree" {
+    const a = std.testing.allocator;
+    var pool = try Pool.init(a, 6, 1);
+    defer pool.deinit();
+    const family = try a.create(Family);
+    defer a.destroy(family);
+    family.* = .{ .gpa = a };
+    var store = try radix.Store.init(a, family.snapshots(), radix.pagesOf(Pool, &pool, 1), .{ .page = page, .min_gap = 1, .min_prompt = 0 });
+    store.limit(.{ .pages = 6, .snaps = 8 });
+    try pool.joinReclaim(.{ .ctx = &store, .call = World.reclaim, .frees = World.frees });
+    const xy = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 101, 102, 103, 104, 0 };
+    const xz = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 201, 202, 203, 204, 0 };
+    var path: [3]u32 = undefined;
+    var first: Lease = .{};
+    try pool.promise(&first, 3);
+    try pool.cover(&first, 3, null); // pages 0, 1, 2
+    try expect(store.keep(.of(&xy), 12, null, first.ids.items, &path).held);
+    pool.finish(&first); // X on 0 and 1, Y on 2: the store's alone
+    var running: Lease = .{};
+    try pool.promise(&running, 3);
+    try pool.cover(&running, 3, null); // pages 3, 4, 5: its own copy of X, then Z
+    try expect(store.keep(.of(&xz), 12, null, running.ids.items, &path).held); // X splits off, Y and Z below it
+    try expectEqual(@as(u32, 2), pool.holders(5)); // Z: the running stream's and the store's
+    try expectEqual(@as(usize, 0), pool.available());
+    // Y's page can go; X's two stay while Z, below them, is mapped by a running stream
+    try expectEqual(@as(usize, 1), pool.reclaimable());
+    try expect(pool.fits(1) and !pool.fits(2));
+    try expect(pool.runFits(1) and !pool.runFits(2) and !pool.runFits(3));
+    var later: Lease = .{};
+    try std.testing.expectError(error.LaneMemory, pool.promise(&later, 2)); // refused, as fits said
+    try pool.promise(&later, 1); // Y's page is reclaimed for it
+    try expectEqual(@as(?u32, 2), pool.claimRun(&later, 1));
+    pool.releaseRun(2, 1);
+    pool.finish(&later);
+    pool.finish(&running); // Z idle: X goes once Z does
+    try expectEqual(@as(usize, 3), pool.reclaimable()); // X's two and Z's
+    try expect(pool.runFits(6));
+    try expect(store.reclaim(pool.total()));
+    try expectEqual(pool.total(), pool.available());
+    pool.leaveReclaim(&store);
+    store.deinit();
+    try expect(pool.idle());
 }

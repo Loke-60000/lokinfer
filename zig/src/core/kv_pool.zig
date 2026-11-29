@@ -234,7 +234,6 @@ pub const Pool = struct {
     free: []u32, // a stack of free ids, `nfree` deep
     nfree: usize,
     promised: usize = 0,
-    nreclaimable: usize = 0, // one non-lease holder, so eviction can free the page
     nkept: usize = 0, // pages with a holder beyond their leases; may also be leased
     nleased: usize = 0, // pages mapped by at least one lease, counted once
     page_bytes: u64,
@@ -245,6 +244,7 @@ pub const Pool = struct {
     depth: u8 = 0, // public changes in progress: the outermost one notifies, after nested calls and rollbacks
     retired: retirement.Retired = .{}, // pages a lease gave back mid-stream, until their readers are done
     freed: ?Freed = null,
+    marks: []bool, // a flag a page: `evictable`'s answer, rebuilt at each ask
 
     pub fn init(gpa: Allocator, count: usize, page_bytes: u64) !Pool {
         const refs = try gpa.alloc(u32, count);
@@ -252,16 +252,19 @@ pub const Pool = struct {
         const leased = try gpa.alloc(u32, count);
         errdefer gpa.free(leased);
         const free = try gpa.alloc(u32, count);
+        errdefer gpa.free(free);
+        const marks = try gpa.alloc(bool, count);
         @memset(refs, 0);
         @memset(leased, 0);
         for (free, 0..) |*f, i| f.* = @intCast(count - 1 - i); // page 0 taken first
-        return .{ .gpa = gpa, .refs = refs, .leased = leased, .free = free, .nfree = count, .page_bytes = page_bytes };
+        return .{ .gpa = gpa, .refs = refs, .leased = leased, .free = free, .nfree = count, .page_bytes = page_bytes, .marks = marks };
     }
 
     pub fn deinit(p: *Pool) void {
         p.gpa.free(p.refs);
         p.gpa.free(p.leased);
         p.gpa.free(p.free);
+        p.gpa.free(p.marks);
         p.retired.deinit(p.gpa);
         p.* = undefined;
     }
@@ -275,12 +278,26 @@ pub const Pool = struct {
         return p.nfree - p.promised;
     }
 
-    /// Pages the store alone holds whose readers are done: evicting its idle leaves frees them now.
+    /// Pages the stores' evictions free now (`evictable`): what a promise or a run's claim can reclaim.
     pub fn reclaimable(p: *const Pool) usize {
-        return p.nreclaimable - retirement.waiting(p);
+        var n: usize = 0;
+        for (p.evictable()) |x| n += @intFromBool(x);
+        return n;
     }
 
-    /// Whether `need` pages could be promised now, the store's idle pages counted.
+    /// The pages eviction frees now, flagged by id: only a store holds them, no reader waits on them, and a store in the
+    /// chain frees them (Reclaim.frees), so a page on a running stream's path never counts. Admission, `fits`,
+    /// `reclaimable` and `runFits` all count these, so what they accept a promise or a claim can then place.
+    fn evictable(p: *const Pool) []const bool {
+        const m = p.marks; // the slice is writable from a const pool: only the engine thread asks
+        @memset(m, false);
+        for (p.reclaims.hooks()) |r| if (r.frees == null) @memset(m, true); // a store that does not say: every page
+        for (p.reclaims.hooks()) |r| if (r.frees) |f| f(r.ctx, m);
+        for (m, p.refs, p.leased, 0..) |*x, r, l, i| x.* = x.* and r == 1 and l == 0 and !retirement.waits(p, i);
+        return m;
+    }
+
+    /// Whether `need` pages could be promised now, the pages eviction frees counted.
     pub fn fits(p: *const Pool, need: usize) bool {
         return p.available() + p.reclaimable() >= p.want(need);
     }
@@ -305,7 +322,6 @@ pub const Pool = struct {
     fn ownership(p: *Pool, id: usize, refs: u32, leased: u32) void {
         const r = p.refs[id];
         const l = p.leased[id];
-        p.nreclaimable = p.nreclaimable - @intFromBool(r == 1 and l == 0) + @intFromBool(refs == 1 and leased == 0);
         p.nkept = p.nkept - @intFromBool(r > l) + @intFromBool(refs > leased);
         p.nleased = p.nleased - @intFromBool(l > 0) + @intFromBool(leased > 0);
         p.refs[id] = refs;
@@ -496,28 +512,24 @@ pub const Pool = struct {
 
     /// The first id of `k` consecutive free pages, highest first (the free stack hands out low ids), or null.
     pub fn findRun(p: *const Pool, k: usize) ?u32 {
-        return p.runAt(k, false);
+        return p.runAt(k, null);
     }
 
     /// Whether `k` consecutive pages could be had now, the pages a store can evict counted free: `claimRun` evicts for
     /// them. A page a store holds outside what it evicts (a disk read's, say) is not, or the claim would then fail.
     pub fn runFits(p: *const Pool, k: usize) bool {
-        return p.runAt(k, true) != null;
+        if (k == 0 or k > p.refs.len) return false;
+        return p.runAt(k, p.evictable()) != null;
     }
 
-    /// Whether a store in the reclaim chain frees page `id`, which no lease maps, by evicting.
-    fn evictable(p: *const Pool, id: usize) bool {
-        for (p.reclaims.hooks()) |r| if (if (r.frees) |f| f(r.ctx, @intCast(id)) else true) return true;
-        return false;
-    }
-
-    fn runAt(p: *const Pool, k: usize, idle_free: bool) ?u32 {
+    /// The highest run of `k` pages each free, or flagged in `evicts` when given.
+    fn runAt(p: *const Pool, k: usize, evicts: ?[]const bool) ?u32 {
         if (k == 0 or k > p.refs.len) return null;
         var end = p.refs.len;
         while (end >= k) {
             const start = end - k;
-            const busy = for (p.refs[start..end], p.leased[start..end], start..) |r, l, i| {
-                if ((r != 0 and !(idle_free and r == 1 and l == 0 and p.evictable(i))) or retirement.held(p, i)) break i;
+            const busy = for (p.refs[start..end], start..) |r, i| {
+                if (if (evicts) |e| !e[i] and (r != 0 or retirement.held(p, i)) else r != 0 or retirement.held(p, i)) break i;
             } else null;
             if (busy) |i| end = i else return @intCast(start);
         }

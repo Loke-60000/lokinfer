@@ -676,16 +676,22 @@ pub const Store = struct {
     pub fn reclaim(s: *Store, want: usize) bool {
         const pages = s.tree.pages;
         // parts and tails first: their path may be in use
-        if (s.decl.specs.len > 0 or s.tails) while (pages.vtable.available(pages.ptr) < want) {
+        if (s.partsFirst()) while (pages.vtable.available(pages.ptr) < want) {
             s.tree.evictAt(evict_mod.partVictim(&s.tree) orelse break);
         };
         while (pages.vtable.available(pages.ptr) < want) if (!s.tree.evictLeaf()) return false;
         return true;
     }
 
-    /// Whether evicting can free page `id`: one the tree holds (not a disk read's, which holds it until the tree takes it).
-    pub fn frees(s: *const Store, id: u32) bool {
-        return s.tree.holds.contains(id);
+    /// Flags the pages `reclaim` can free (Reclaim.frees): the tree's, never a disk read's it holds until the tree takes
+    /// it, nor one a pinned node or a running stream's path keeps.
+    pub fn frees(s: *const Store, out: []bool) void {
+        s.tree.frees(out, s.partsFirst());
+    }
+
+    /// Whether `reclaim` evicts parts and tails before leaves.
+    fn partsFirst(s: *const Store) bool {
+        return s.decl.specs.len > 0 or s.tails;
     }
 
     /// One log line after a prompt pass: where it resumed, how many states it kept, and what the tree holds.

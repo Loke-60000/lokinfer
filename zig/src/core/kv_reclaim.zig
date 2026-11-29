@@ -5,8 +5,9 @@ const std = @import("std");
 pub const Reclaim = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, want: usize) bool,
-    /// Whether evicting can free page `id`, one the pool's leases do not map (null: every page it alone holds).
-    frees: ?*const fn (ctx: *anyopaque, id: u32) bool = null,
+    /// Sets `out[id]` for each page its evictions can free, as `call` reaches them, and clears it for each other page
+    /// it holds (null: every page counts, as if it held them all). `out` is indexed by page id.
+    frees: ?*const fn (ctx: *anyopaque, out: []bool) void = null,
 };
 
 /// Stores one pool asks at most: a family's prompt store today, room for a drafter's and a second family's (P8).
