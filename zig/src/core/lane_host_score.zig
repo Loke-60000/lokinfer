@@ -35,6 +35,7 @@ pub const Ask = struct {
 /// Questions waiting for the engine thread (under the host's lock).
 pub const Queue = struct {
     asks: std.ArrayList(*Ask) = .empty,
+    answered: std.Io.Condition = .init, // askers alone wait here, untimed: the lane thread's timed waits use `wake`
     /// Scores past their first step and before their last (engine thread only), oldest first.
     running: std.ArrayList(*Ask) = .empty,
     /// While streams decode, no score steps before this awake-clock time: what the last steps owe them (engine thread).
@@ -82,10 +83,11 @@ pub fn decide(ctx: *anyopaque, d: *api.Decision) error{ Failed, Refused }!void {
 fn put(h: *LaneHost, ask: *Ask) error{Failed}!void {
     h.lock();
     defer h.unlock();
-    if (h.closing) return error.Failed;
+    if (h.closing.load(.acquire)) return error.Failed;
+    @import("lane_activity.zig").restoreWork(h) catch return error.Failed;
     h.scores.asks.append(h.gpa, ask) catch return error.Failed;
     h.wake.broadcast(h.io);
-    while (!ask.done) h.wake.waitUncancelable(h.io, &h.mutex);
+    while (!ask.done) h.scores.answered.waitUncancelable(h.io, &h.mutex);
     if (ask.failed) return error.Failed;
 }
 
@@ -100,7 +102,7 @@ pub fn answer(h: *LaneHost) void {
     if (h.core.activeCount() == 0) return answerWith(h, null); // nothing decoding: every score to its end
     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     if (t0 < h.scores.next_ns) return answerWith(h, 0); // the decoders' time: new scores queue, none steps
-    answerWith(h, envSize("TENSORFOLD_DECISION_ROWS", rows_beside_default));
+    answerWith(h, envSize(std.c.getenv("TENSORFOLD_DECISION_ROWS"), rows_beside_default));
     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     h.scores.next_ns = t1 + owed(t1 - t0, envShare());
 }
@@ -126,7 +128,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
         for (list) |a| {
             var longest: usize = 0;
             for (a.branches) |b| longest = @max(longest, b.len);
-            if (a.prompt.len + longest > envSize("TENSORFOLD_DECISION_MAX_TOKENS", max_tokens_default)) {
+            if (a.prompt.len + longest > envSize(std.c.getenv("TENSORFOLD_DECISION_MAX_TOKENS"), max_tokens_default)) {
                 std.log.warn("lane host: a decision of {d} prompt tokens passes TENSORFOLD_DECISION_MAX_TOKENS", .{a.prompt.len});
                 a.failed = true;
                 finished.append(h.gpa, a) catch {};
@@ -165,7 +167,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
         defer finished.append(h.gpa, a) catch {};
         // a drain's deadline stops the queue: the started score finishes, the rest fail without running
         h.lock();
-        const closing = h.closing;
+        const closing = h.closing.load(.acquire);
         h.unlock();
         if (closing) {
             a.failed = true;
@@ -204,7 +206,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
     }
     h.lock();
     for (finished.items) |a| a.done = true;
-    h.wake.broadcast(h.io);
+    h.scores.answered.broadcast(h.io);
     h.unlock();
 }
 
@@ -215,9 +217,9 @@ fn envShare() f64 {
     return if (x > 0 and x <= 1) x else share_default;
 }
 
-/// A positive whole-number setting, else `default` (unset, empty or malformed).
-fn envSize(name: [:0]const u8, default: usize) usize {
-    const v = std.c.getenv(name) orelse return default;
+/// A positive whole-number setting's value, else `default` (unset, empty or malformed).
+fn envSize(value: ?[*:0]const u8, default: usize) usize {
+    const v = value orelse return default;
     const n = std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.span(v), " "), 10) catch return default;
     return if (n == 0) default else n;
 }
@@ -229,7 +231,7 @@ pub fn close(h: *LaneHost) void {
         if (job.state != null) if (backend.vtable.score_drop) |drop| drop(backend.ptr, job);
     };
     h.lock();
-    h.closing = true;
+    h.closing.store(true, .release);
     for (h.scores.asks.items) |a| {
         a.failed = true;
         a.done = true;
@@ -240,6 +242,7 @@ pub fn close(h: *LaneHost) void {
     }
     h.scores.asks.clearAndFree(h.gpa);
     h.scores.running.clearAndFree(h.gpa);
+    h.scores.answered.broadcast(h.io);
     h.wake.broadcast(h.io);
     h.unlock();
 }

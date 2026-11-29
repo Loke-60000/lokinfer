@@ -103,7 +103,6 @@ pub const Lanes = struct {
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
             .exact_width = if (drafting) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
-            .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
@@ -117,6 +116,7 @@ pub const Lanes = struct {
             .shared_costs = if (block) &copy_policy.shared_costs else &.{}, // DFlash2's shared rounds keep main's prices
             .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
             .shared_drafts = if (block) 0 else shared_head_drafts,
+            .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts
             .hidden_rows = sharing,
             .batch_rows = if (sharing) engine.shared_rows else 0,
             .max_streams = if (sharing) engine.max_shared else 1,
@@ -231,10 +231,10 @@ pub const Lanes = struct {
     }
 
     /// One chunk of the stream's prompt pass (other rounds run between); true once the first token is drawn.
-    fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
-        return prefillStep(of(ptr), s);
+    fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, cap: u32) anyerror!bool {
+        return prefillStep(of(ptr), s, cap);
     }
-    pub fn prefillStep(self: anytype, s: *lanes.Stream) !bool {
+    pub fn prefillStep(self: anytype, s: *lanes.Stream, cap: u32) !bool {
         const going: ?usize = if (self.lanes.getPtr(s)) |l| l.fill else null;
         const from = if (going == null) try self.opening(s) else null;
         if (going == null) try self.images(s, from);
@@ -247,14 +247,14 @@ pub const Lanes = struct {
         self.x.e.prompt_logprobs = sink.want();
         defer self.x.e.prompt_logprobs = null;
         var keeps: share_mod.Keeps = undefined;
-        const step = try self.x.chunk(s.prompt(), at, !@import("cuda_prompt_solo.zig").othersDecode(&self.lanes, s), from, .{ .ptr = s, .check = cancelled }, self.marksOf(s, &keeps));
+        const step = try self.x.chunkCapped(s.prompt(), at, !@import("cuda_prompt_solo.zig").othersDecode(&self.lanes, s), from, .{ .ptr = s, .check = cancelled }, self.marksOf(s, &keeps), cap); // the lane host's row cap
         if (step.first) |first| {
             lanes.prefill_widths.completed(self.x.e.gpa, s, step.rows);
             l.first = self.take(first);
             l.fill = null;
             return true;
         }
-        l.fill = at + step.rows; // a cold pass's cut (cuda_prompt_cuts), so uncapped; the share still works by time
+        l.fill = at + step.rows; // a cold cut, or full GLM-5.3's capped step's end on its chunk's grid (cuda_prompt_cuts)
         if (s.settle_step) { // its tail would land in the next decode round's time
             try self.x.e.stream.synchronize();
             lanes.prefill_widths.completed(self.x.e.gpa, s, step.rows);
@@ -266,10 +266,11 @@ pub const Lanes = struct {
         const self = of(ptr);
         const l = self.lanes.getPtr(s) orelse return;
         const at = l.fill orelse return;
-        if (at <= s.cached or s.reuse.hook == null) return;
-        try self.x.bind(l.slot);
+        if (at <= s.cached) return;
         var keeps: share_mod.Keeps = undefined;
-        _ = self.x.chunk(s.prompt(), at, false, null, .{ .ptr = null, .check = cancelNow }, self.marksOf(s, &keeps)) catch |err| {
+        const marks = self.marksOf(s, &keeps) orelse return;
+        try self.x.bind(l.slot);
+        _ = self.x.chunk(s.prompt(), at, false, null, .{ .ptr = null, .check = cancelNow }, marks) catch |err| {
             if (err == error.Cancelled) return;
             return err;
         };
@@ -360,8 +361,7 @@ pub const Lanes = struct {
     fn images(self: *Lanes, s: *lanes.Stream, from: ?engine.Resume) !void {
         if (s.images.len == 0) return;
         const v = self.x.e.images orelse return error.NoVision;
-        try v.begin(self.x.e.slot, s.images, if (from) |r| r.at else 0); // a refusal here leaves every rank as it was
-        try self.x.images(v);
+        try self.x.encode(v, s.images, if (from) |r| r.at else 0);
     }
     const Sink = @import("cuda_prompt_sink.zig").Sink;
 

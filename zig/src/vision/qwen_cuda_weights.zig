@@ -40,6 +40,8 @@ const Reader = struct {
 
     /// A linear's weight as bf16: stored so, or ModelOpt's MXFP8 or NVFP4 planes and scales decoded on the host.
     fn linear(r: *Reader, gpa: std.mem.Allocator, sink: anytype, name: []const u8, shape: [2]usize) !u64 {
+        const n = shape[0];
+        const k = shape[1];
         var buf: [96]u8 = undefined;
         const full = try std.fmt.bufPrint(&buf, "{s}{s}", .{ r.prefix, name });
         const stored = try r.ck.get(full);
@@ -48,11 +50,11 @@ const Reader = struct {
             .u8 => .nvfp4,
             else => return r.get(sink, name, &shape),
         };
-        const n, const k = shape;
         const width = if (kind == .nvfp4) k / 2 else k;
-        const stem = full[0 .. full.len - ".weight".len];
-        if (!std.mem.endsWith(u8, full, ".weight") or k % dequant.group(kind) != 0 or !stored.is(stored.dtype, &.{ n, width })) return refuse(full, kind);
+        const shaped = std.mem.endsWith(u8, full, ".weight") and k % dequant.group(kind) == 0 and stored.is(stored.dtype, &.{ n, width });
+        if (!shaped) return refuse(full, kind);
         var sb: [112]u8 = undefined;
+        const stem = full[0 .. full.len - ".weight".len];
         const scale = try r.ck.get(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{stem}));
         const scale_ok = switch (kind) {
             .mxfp8 => scale.is(.u8, &.{ n, k / 32 }) or scale.is(.f8_e8m0, &.{ n, k / 32 }),
@@ -62,7 +64,7 @@ const Reader = struct {
         var global: f32 = 1;
         if (kind == .nvfp4) {
             const g = try r.ck.get(try std.fmt.bufPrint(&sb, "{s}.weight_scale_2", .{stem}));
-            if (g.dtype != .f32 or g.numel() != 1) return refuse(full, kind);
+            if (g.dtype != .f32 or g.bytes.len != 4) return refuse(full, kind);
             global = @bitCast(std.mem.readInt(u32, g.bytes[0..4], .little));
         }
         const activation = try std.fmt.bufPrint(&sb, "{s}.input_scale", .{stem});

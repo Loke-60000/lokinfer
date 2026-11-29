@@ -24,10 +24,21 @@ pub const Rules = struct {
     page: u32 = 0,
     /// Keep the prompt's last page for a later turn whose history it did not name (unpaged: last chunk, none named).
     tail: bool = false,
+    /// A paged store also keeps a mark below its first page where it stands, a state with no pages whose snapshot holds
+    /// its rows (false: it rounds down to 0 and keeps nothing). Unplanned stores of legacy snapshots without tails only.
+    below_page: bool = false,
     /// Repeated raw prompts keep near their end; only families that allow any-row cuts opt in (0: off).
     repeat_min: u32 = 0,
     /// Image and keyed prompts also count as repeats, under the key lookups and saves use (false: raw prompts only).
     repeat_keyed: bool = false,
     /// Keep one before where the prompt parts from the one it resumed (a miss: the longest kept one), however near.
     fork: bool = false,
+    /// Spacing of a bounded ladder of checkpoints under the history (0: off; only chunk-invariant families opt in).
+    intermediate: u32 = 0,
+    /// Checkpoints kept from the ladder at most, the largest positions first.
+    intermediate_most: u8 = 0,
+    /// Prompts shorter than this, and ladder positions before it, keep none.
+    intermediate_min: u32 = 32768,
+    /// Message starts a request keeps states at, latest first; the rewind moves to its message's start (0: off).
+    message_starts: u8 = 0,
 };

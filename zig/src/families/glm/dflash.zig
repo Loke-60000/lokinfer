@@ -1,4 +1,4 @@
-//! DFlash2 drafts (--drafter): incoai/GLM-5.3-Flash-DFlash2 (CC BY-NC-ND 4.0, read unmodified), after z-lab (MIT).
+//! DFlash2 drafts (--drafter): incoai/GLM-5.3-Flash-DFlash2 (Apache-2.0, read unmodified), after z-lab (MIT).
 const std = @import("std");
 const cuda = @import("cuda");
 const mm = @import("cuda_mm.zig");
@@ -44,9 +44,16 @@ pub fn confidence() !f64 {
     return @import("sys").environment.read(f64, "TF_GLM_DRAFT_CONFIDENCE", 0.7);
 }
 
+/// The drafter MLP split: two ranks as before; three or more with `wide` (Settings.draftWide) and 256-aligned shares.
+pub const MlpSplit = struct { split: bool, ff: usize };
+pub fn mlpSplit(world: usize, wide: bool) MlpSplit {
+    if (world < 2 or (world > 2 and !wide) or FF % world != 0 or (FF / world) % 256 != 0) return .{ .split = false, .ff = FF };
+    return .{ .split = true, .ff = FF / world };
+}
+
 /// Device bytes of the loader's raw scratch: a 4-bit linear's words, scales and biases, for the largest at `world`.
-pub fn rawBytes(bits: u8, world: usize) usize {
-    const ff: usize = if (world == 2) FF / 2 else FF; // the MLP width a rank holds, as dflash_load splits it
+pub fn rawBytes(bits: u8, world: usize, wide: bool) usize {
+    const ff = mlpSplit(world, wide).ff; // the MLP width a rank holds, as dflash_load splits it
     const nk: usize = @max(5 * D * D, 2 * ff * D); // fc, or gate and up stacked
     return if (bits == 4) nk / 2 + 2 * nk / 32 + 1024 else 256;
 }
@@ -60,7 +67,7 @@ pub const Kernels = struct {
     swiglu: cuda.Function,
     attn_part: cuda.Function,
     attn_merge: cuda.Function,
-    sum2: cuda.Function,
+    sumn: cuda.Function, // the split down's fp32 partials of every rank summed in rank order
     top16_part: cuda.Function,
     top16_merge: cuda.Function,
     gsum: cuda.Function,
@@ -110,7 +117,7 @@ pub const Drafter = struct {
     norm: u64 = 0,
     pred: []u16 = &.{}, // the selector's codebooks, bf16 [VOCAB][RANK] (host: it reads 16 rows a draft)
     succ: []u16 = &.{},
-    split: bool, // the MLP split across two ranks (gate and up by rows, down by K)
+    split: bool, // the MLP split across the ranks (gate and up by rows, down by K): mlpSplit
     ff: usize, // the MLP width this rank holds
     rank: usize,
     world: usize,
@@ -143,7 +150,7 @@ pub const Drafter = struct {
     logits: u64 = 0,
     part: u64 = 0, // the linears' K-slice partials
     gs: u64 = 0, // a 4-bit linear's input group sums [MAX_CTX][5 * D / 64]
-    sums: u64 = 0, // the split down's gathered fp32 partials [2][MAX_M][D]
+    sums: u64 = 0, // the split down's gathered fp32 partials [world][MAX_M][D]
     cin: u64 = 0,
     c1: u64 = 0,
     ctx: u64 = 0,
@@ -288,7 +295,7 @@ pub const Drafter = struct {
             }
         }
         const M = S * BLOCK;
-        try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
+        try uploadIds(dr, e, dr.h_ids[0..M]);
         try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
         try block.upload(dr, e, dr.rings, std.mem.sliceAsBytes(dr.h_rings[0..S]));
         try block.upload(dr, e, dr.starts, std.mem.sliceAsBytes(dr.h_starts[0..S]));
@@ -314,6 +321,11 @@ pub const Drafter = struct {
     }
 };
 
+fn uploadIds(dr: *const Drafter, e: anytype, ids: []const i32) !void {
+    try @import("cuda_forward.zig").checkTokenIds(ids, e.c.vocab);
+    try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(ids));
+}
+
 /// Prompt context retained in the window; row0 is a tap-buffer offset, not a position; cap is that buffer's rows.
 pub fn promptRun(ring: u64, taps: u64, start: usize, rows: usize, len: usize, row0: usize, cap: usize) !?Run {
     if (start > len or rows > len - start) return error.BadPromptContext;
@@ -328,4 +340,26 @@ pub fn ingestPrompt(dr: anytype, e: anytype, i: u32, start: usize, rows: usize, 
     const s = try dr.slot(i);
     const run = (try promptRun(s.ring.?.ptr, dr.taps_prefill, start, rows, len, row0, dr.tap_rows)) orelse return;
     try dr.ingest(e, &.{run});
+}
+
+test "GLM embedding: DFlash generated IDs are checked before their upload" {
+    const Fake = struct {
+        var calls: usize = 0;
+        fn copy(_: u64, _: ?*const anyopaque, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            calls += 1;
+            return cuda.abi.error_not_ready;
+        }
+    };
+    var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
+    d.api.cuMemcpyHtoDAsync_v2 = Fake.copy;
+    var dr: Drafter = undefined;
+    dr.ids = 0;
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    const e = .{ .d = &d, .stream = stream, .c = @import("config.zig").Config{ .vocab = 154880 } };
+    for ([_][2]i32{ .{ 154880, MASK }, .{ -1, MASK }, .{ 0, 154880 }, .{ MASK, -1 } }) |ids| {
+        try std.testing.expectError(error.BadTokenId, uploadIds(&dr, &e, &ids));
+        try std.testing.expectEqual(0, Fake.calls);
+    }
+    try std.testing.expectError(error.NotReady, uploadIds(&dr, &e, &.{ 127, MASK }));
+    try std.testing.expect(Fake.calls > 0);
 }

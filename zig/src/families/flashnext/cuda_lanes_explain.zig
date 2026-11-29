@@ -9,6 +9,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
         error.FlashNextShareRanks, error.FlashNextShareNeedsPages, error.BadKvShare => explain(err),
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported, error.BadHeadKv, error.BadKv4 => explain(err),
+        error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
         error.IdentitiesNeedOneRank, error.IdentitiesMalformed, error.IdentitiesDuplicate, error.IdentitiesTooMany => explain(err),
         error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
         error.AblateFileMissesDirections, error.AblateFileMissesLambdas, error.AblateFileMissesFirstLayer => explain(err),

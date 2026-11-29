@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="docs/images/lokinfer-banner.jpg" alt="Lokinfer" width="100%">
+</p>
+
 # Lokinfer
 
-Lokinfer is a fork of [TensorFold](https://github.com/ashhart/TensorFold) v1.2.7 (`93a2e93e`) that adds a few features
+Lokinfer is a fork of [TensorFold](https://github.com/ashhart/TensorFold) v1.3.7 (`b3366549`) that adds a few features
 and settings of its own. They cover per-request abliteration, a decision API with its own model ids, drafting per
 language, and prompt states shared between requests on the KV page pool, built on TensorFold's own prompt cache and disk
 tier. None of them changes the weights, and the stock model's replies stay the same token for token.
@@ -11,7 +15,7 @@ Build and run it like TensorFold. [README-upstream.md](README-upstream.md) has t
 
 | Patch | Change | Setting | By |
 | --- | --- | --- | --- |
-| `0001`, `0002` | NVIDIA's quantized FP4 vision tower, and an image budget of 16,384 tokens | | MiaAI-Lab |
+| `0002` | An image budget of 16,384 tokens (`0001`, NVIDIA's quantized FP4 vision tower, is in TensorFold since 1.3) | | MiaAI-Lab |
 | `0003` | `--kv-cache fp8` for Flash Next on CUDA | `--kv-cache fp8` | MiaAI-Lab |
 | `0004` | An MXFP8 prompt tile, for 7 to 9% faster prefill | | MiaAI-Lab |
 | `0005` | Video input on the Flash Next CUDA engine | | chai-md, rebased by MiaAI-Lab |
@@ -44,3 +48,5 @@ TensorFold is under the Apache License 2.0 ([LICENSE](LICENSE)). MiaAI-Lab's pat
 - **French and German draft lists** for `TF_FLASHNEXT_DRAFT_VOCAB`: from MiaAI-Lab's
   `lang-draft-vocabs` branch, which took them from the language draft vocabularies by Javier
   ([jvr0x](https://github.com/jvr0x)).
+- **Banner:** by Loke-60000. The Earth is rendered from NASA's Apollo 17 "Blue Marble" photograph (public domain), and
+  the wordmark is set in Norse by Joël Carrouché (free font licence).

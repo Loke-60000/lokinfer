@@ -7,6 +7,8 @@ const cli = @import("cli.zig");
 pub const Engines = struct {
     version: []const u8,
     chip: ?[]const u8 = null,
+    kernels: ?bool = null,
+    kernel_sms: ?[]const u32 = null,
     optional_libraries: []const @import("sys").optional_libraries.Status = &.{},
     backends: []const []const u8 = &.{},
     /// model_type to the weight formats it reads, as gate entries name them; `decisions` lists the decision-only ones.
@@ -59,6 +61,14 @@ pub fn capabilities(w: *std.Io.Writer, e: Engines) !void {
         .available = [_][]const u8{"stable"},
         .registered_switches = api.profile.entries,
     }, .{}, w);
+    if (e.kernel_sms) |sms| {
+        try w.writeAll(", \"kernels\": ");
+        try std.json.Stringify.value(e.kernels, .{}, w);
+        try w.writeAll(", \"kernel_sms\": ");
+        try std.json.Stringify.value(sms, .{}, w);
+    }
+    try w.writeAll(", \"token_stream_versions\": ");
+    try std.json.Stringify.value(@import("token_stream.zig").versions, .{}, w);
     if (e.p2p) |p| try w.print(", \"p2p\": {s}", .{p});
     try w.writeAll("}\n");
 }
@@ -82,6 +92,22 @@ test "capability audit: environment list is a subset beside the complete profile
         if (!listed) additional += 1;
     }
     try std.testing.expect(additional > 0);
+}
+
+fn declaredEnv(name: []const u8) bool {
+    for (cli.env) |listed| if (std.mem.eql(u8, listed, name)) return true;
+    return false;
+}
+
+test "capability audit: environment declares every variable serve reads" {
+    // The app's variables page accepts only this list (#3684): common rules plus serve's direct reads.
+    const e = @import("sys").environment;
+    for (e.rules) |r| {
+        if (r.scope != .common) continue;
+        try std.testing.expect(declaredEnv(r.name));
+    }
+    const direct = [_][]const u8{ "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" };
+    for (direct) |name| try std.testing.expect(declaredEnv(name));
 }
 
 test "capability audit: decision-only formats are listed apart from the formats a family chats in" {

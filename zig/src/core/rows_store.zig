@@ -8,6 +8,7 @@ pub const chain = @import("rows_chain.zig");
 pub const file = @import("rows_file.zig");
 pub const write = @import("rows_write.zig");
 pub const read = @import("rows_read.zig");
+pub const seal = @import("rows_seal.zig");
 const dirs = @import("lanes").learned_dirs;
 const Admission = @import("lanes").learned_disk.Admission;
 const Allocator = std.mem.Allocator;
@@ -29,6 +30,8 @@ pub const Image = struct {
     blank_bytes: ?*const fn (ptr: *anyopaque, at: u32) u64 = null,
     /// Copy `in`, back to back, into `ranges` of `saved`'s image.
     scatter: *const fn (ptr: *anyopaque, saved: pc.Saved, ranges: []const image.Range, in: []const u8) anyerror!void,
+    /// Rows may disappear outside cache eviction; stage at the completed keep boundary when true.
+    transient: ?*const fn (ptr: *anyopaque, saved: pc.Saved) bool = null,
     /// Whether `saved`'s image can still be read whole (null: always).
     whole: ?*const fn (ptr: *anyopaque, saved: pc.Saved) bool = null,
 };
@@ -69,6 +72,7 @@ pub const Options = struct {
     longest: u32 = 0, // the longest state the host keeps: the permit takes one whole, within the RAM store's budget
     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
     min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
+    key: ?seal.Key = null, // files sealed under this key (TENSORFOLD_ROWS_KEY_FILE's when null; neither: plain)
 };
 
 /// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
@@ -129,6 +133,7 @@ pub const Rows = struct {
     min_tokens: u32 = 0, // shorter kept states are never queued: their prefill costs less than their disk writes
     failures: write.Failures = .{},
     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
+    key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
@@ -151,15 +156,18 @@ pub const Rows = struct {
     /// A store holding only its names, nothing read: from here `deinit` alone owns `r` and its strings.
     fn init(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
         const img = family.vtable.rows orelse return error.RowsUnsupported;
+        const key = o.key orelse try seal.fromEnv();
         const r = try gpa.create(Rows);
         errdefer gpa.destroy(r);
         var h = std.hash.Wyhash.init(0x726f7773);
         h.update(std.mem.asBytes(&o.identity));
+        // sealed states live apart from plain ones and from another key's: neither store finds the other's
+        if (key) |k| h.update(&seal.fingerprint(&k));
         const id = h.final();
         const root = try gpa.dupe(u8, o.root);
         errdefer gpa.free(root);
         const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/{x:0>16}", .{ o.root, id }, 0);
-        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill };
+        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill, .key = key };
         return r;
     }
 
@@ -175,6 +183,7 @@ pub const Rows = struct {
         if (r.stage.len > 0) r.gpa.free(r.stage);
         r.gpa.free(r.dir);
         r.gpa.free(r.root);
+        if (r.key) |*k| std.crypto.secureZero(u8, k);
         r.gpa.destroy(r);
     }
 
@@ -447,7 +456,9 @@ pub const Rows = struct {
                 r.readState(p) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     _ = platform.c.unlink(p);
-                    dropped.add(err);
+                    if (err == error.RowsAuth) {
+                        pc.note("imprint: disk state {s} failed authentication (altered, or sealed under another key); it is forgotten", .{name});
+                    } else dropped.add(err);
                 };
             }
         }
@@ -455,7 +466,7 @@ pub const Rows = struct {
 
     /// A state file's metadata checked against its name, kept for lookups (its payload is checked when read).
     fn readState(r: *Rows, p: [:0]const u8) !void {
-        var o = try file.open(p, .state, null);
+        var o = try file.open(p, .state, null, r.key);
         defer o.close();
         const m = try file.meta(&o, r.gpa);
         defer r.gpa.free(m);
@@ -543,14 +554,7 @@ fn onGrid(kept: []const u32, at: u32, grid: u32) bool {
     return true;
 }
 
-/// A planned state's starts with its own position last: its blocks' last chunk ends by it.
-pub fn withAt(a: Allocator, starts: []const u32, at: u32, planned: bool) ![]u32 {
-    if (!planned) return a.alloc(u32, 0);
-    var out = try a.alloc(u32, starts.len + 1);
-    @memcpy(out[0..starts.len], starts);
-    out[starts.len] = at;
-    return out;
-}
+pub const withAt = chain.withAt;
 
 fn dayNow() u64 {
     var t: platform.c.timespec = undefined;

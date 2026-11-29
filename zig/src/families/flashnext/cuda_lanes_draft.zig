@@ -7,14 +7,13 @@ const be = lanes.backend;
 
 /// TF_FLASHNEXT_BATCH_HEADS=0 drafts a shared round's streams one at a time (the batched head gives the same drafts).
 pub fn batchHeads() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_BATCH_HEADS") orelse return true;
-    return !std.mem.eql(u8, std.mem.span(v), "0");
+    // the startup check refused every malformed value already, so a plain default stands here
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_BATCH_HEADS", true) catch true;
 }
 
 /// TF_FLASHNEXT_SAMPLED_HEADS=0 keeps sampled streams (temperature above zero) out of a shared round's batched head.
 pub fn sampledHeads() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_SAMPLED_HEADS") orelse return true;
-    return !std.mem.eql(u8, std.mem.span(v), "0");
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_SAMPLED_HEADS", true) catch true;
 }
 
 /// TF_FLASHNEXT_DEPTH_LOG=1: every 200 draft calls, the drafts a stream got by round width (streams drafting together).
@@ -22,13 +21,12 @@ var depth_hist: [5][max_hist]u64 = @splat(@splat(0));
 var depth_calls: u64 = 0;
 const max_hist = 17;
 
-/// A round's greedy chains: depth (main's 6 past `wideStreams()` drafting) and stop (0.6 beside another open stream).
+/// A round's greedy chains: depth (main's 6 past `wideStreams()` drafting) and the configured stop.
 pub const Rule = struct { greedy: usize, greedy_stop: f64 };
-pub const shared_stop: f64 = 0.6;
 
 pub fn rule(self: anytype, width: usize) Rule {
     const greedy = if (width <= wideStreams()) self.depth_greedy else @min(self.depth_greedy, mtp.default_depth);
-    const stop = if (sharedRule() and busy(&self.lanes)) shared_stop else self.confidence;
+    const stop = self.confidence;
     return .{ .greedy = greedy, .greedy_stop = stop };
 }
 
@@ -40,26 +38,7 @@ pub fn stopFor(self: anytype, r: Rule, sm: ?mtp.Sampling) f64 {
 /// TF_FLASHNEXT_GREEDY_WIDE: the round width (streams drafting together) up to which greedy chains keep their depth.
 pub const default_wide: usize = 4;
 fn wideStreams() usize {
-    const v = std.c.getenv("TF_FLASHNEXT_GREEDY_WIDE") orelse return default_wide;
-    return std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_wide;
-}
-
-/// TF_FLASHNEXT_SHARED_DRAFTS=0: greedy chains keep the engine's stop rule beside other streams too.
-fn sharedRule() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_SHARED_DRAFTS") orelse return true;
-    return !std.mem.eql(u8, std.mem.span(v), "0");
-}
-
-/// More than one stream in `lanes` (keyed by stream) is neither finished nor paused: decoding, filling or resuming.
-pub fn busy(lanes_map: anytype) bool {
-    var open: usize = 0;
-    var it = lanes_map.keyIterator();
-    while (it.next()) |st| {
-        if (st.*.finished or st.*.paused) continue;
-        open += 1;
-        if (open > 1) return true;
-    }
-    return false;
+    return @import("sys").environment.read(usize, "TF_FLASHNEXT_GREEDY_WIDE", default_wide) catch default_wide;
 }
 
 /// Requests without trees or media drafted together: draftFn's rollbacks, one head pass a step; `done` marks them.

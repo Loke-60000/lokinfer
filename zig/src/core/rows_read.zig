@@ -42,7 +42,7 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges: 
     const n = image.total(ranges);
     var buf: [1200]u8 = undefined;
     const p = try file.path(&buf, r.dir, &chain.hex(name), ext, false);
-    var o = file.open(p, kind, name) catch |err| return bad(r, name, ext, err);
+    var o = file.open(p, kind, name, r.key) catch |err| return bad(r, name, ext, err);
     defer o.close();
     if (o.trailer.payload != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
     const stage = try r.staged(n);
@@ -51,10 +51,10 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges: 
     return o.trailer.payload + o.trailer.meta + @sizeOf(file.Trailer);
 }
 
-/// Whether a family refused what a file holds (words that differ, a size or a range that does not fit its blank).
+/// Whether a family refused what a file holds (words that differ, of another world or layout; a size or range unfit).
 fn refused(err: anyerror) bool {
     return switch (err) {
-        error.SnapshotSize, error.BadKeptRange, error.DiskWords, error.KeptWordsDiffer => true,
+        error.SnapshotSize, error.BadKeptRange, error.DiskWords, error.KeptWordsDiffer, error.DiskWorld, error.DiskLayout => true,
         else => false,
     };
 }
@@ -67,7 +67,10 @@ fn scatter(r: *Rows, name: Name, ext: []const u8, saved: pc.Saved, ranges: []con
 /// A file that failed its checks deleted, with every state that names it; the error passed on.
 fn bad(r: *Rows, name: Name, ext: []const u8, err: anyerror) anyerror {
     r.counts.failed += 1;
-    pc.note("imprint: a disk {s} failed its check ({s}); it and the states naming it are forgotten", .{ if (std.mem.eql(u8, ext, ".blk")) "block" else "state", @errorName(err) });
+    const what = if (std.mem.eql(u8, ext, ".blk")) "block" else "state";
+    if (err == error.RowsAuth) {
+        pc.note("imprint: disk {s} {s}{s} failed authentication (altered, or sealed under another key); it and the states naming it are forgotten", .{ what, chain.hex(name), ext });
+    } else pc.note("imprint: a disk {s} failed its check ({s}); it and the states naming it are forgotten", .{ what, @errorName(err) });
     write.fence(r);
     rows_store.unlinkName(r.dir, name, ext);
     if (std.mem.eql(u8, ext, ".blk")) _ = r.blocks.remove(chain.stem(name));
@@ -97,7 +100,7 @@ fn present(r: *Rows, i: usize) !void {
     const st = r.states.items[i];
     var buf: [1200]u8 = undefined;
     const p = try file.path(&buf, r.dir, &chain.hex(st.name), ".st", false);
-    var o = file.open(p, .state, st.name) catch |err| return bad(r, st.name, ".st", err);
+    var o = file.open(p, .state, st.name, r.key) catch |err| return bad(r, st.name, ".st", err);
     defer o.close();
     if (o.trailer.block != r.keying.block or o.trailer.at != st.at) return bad(r, st.name, ".st", error.RowsRead);
 }
@@ -128,9 +131,9 @@ fn attempt(s: *pc.Store, prompt: []const u32, born: u32, starts: []const u32, sp
     const name = candidate.name;
     const bytes = r.blankBytes(candidate.at);
     if (bytes > s.budget or s.most == 0) return have;
-    if (!ready(s, bytes)) present(r, chosen) catch |err| return failed(before, candidate.at, err, have); // nothing goes to make room for a state whose file is gone
+    if (!ready(s, candidate.at, bytes)) present(r, chosen) catch |err| return failed(before, candidate.at, err, have); // nothing goes to make room for a state whose file is gone
     if (r.spill != .off) r.touch(chosen); // the newest: the spills that make room for it push older states off first
-    while (!ready(s, bytes)) {
+    while (!ready(s, candidate.at, bytes)) {
         if (s.family.vtable.trim) |trim| {
             const spare = s.spare();
             trim(s.family.ptr, s.budget -| s.held -| bytes);
@@ -165,8 +168,11 @@ fn attempt(s: *pc.Store, prompt: []const u32, born: u32, starts: []const u32, sp
     return e;
 }
 
-fn ready(s: *const pc.Store, bytes: u64) bool {
+fn ready(s: *const pc.Store, at: u32, bytes: u64) bool {
     if (s.held > s.budget or s.entries.items.len >= s.most) return false;
+    const f = s.family.vtable;
+    // a pool without trim reads into spare storage that takes the state, as a keep would
+    if (f.trim == null) if (f.reuses) |reuses| if (reuses(s.family.ptr, at)) return true;
     const room = s.budget - s.held;
     const spare = s.spare();
     return spare <= room and bytes <= room - spare;

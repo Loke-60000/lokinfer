@@ -12,9 +12,11 @@ release fixes it, and the release notes say which one.
   tokens than the copy store would. A short resume that also keeps a new state can start 17-23 ms later than the copy
   store's on a GB10 (153 against 130 ms at 3K tokens). Each state's sliding caches take 12 pool pages (168 MiB at two loops).
 - Flash Next on CUDA with `TF_KV_SHARE=n`: a kept state resumes on a 256-token page edge (the copy store resumes at
-  any token), so a turn prefills up to 255 more tokens. With the MTP head loaded, only drafting streams keep states,
-  since a stream without drafts leaves the head's rows on its pages unwritten. With `--spill-gib`, states the store
-  evicts are written in the copy store's image, so either store reads the other's files; only page-edge states read back.
+  any token), so a turn prefills up to 255 more tokens. A chat whose history is shorter than one page is the exception:
+  its state is kept where the history ends, with its rows copied, and is never written to disk. With the MTP head
+  loaded, only drafting streams keep states, since a stream without drafts leaves the head's rows on its pages
+  unwritten. With `--spill-gib`, states the store evicts are written in the copy store's image, so either store reads
+  the other's files; only page-edge states read back.
 - Kolibri-1 on CUDA with `TF_KV_SHARE=n`: the prompt store keeps whole 512-token pages, so a shared start shorter
   than a page (a chat template's first 45 tokens, say) is not reused, and a prompt is cut at a page boundary. On a GB10,
   cold 2K chat prompts take about 10% longer to the first token than without the store (0.87 against 0.79 s). Decode

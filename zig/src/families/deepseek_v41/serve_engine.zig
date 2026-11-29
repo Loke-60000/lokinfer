@@ -21,6 +21,23 @@ const sched_host = @import("sched_host.zig");
 const serve_line = @import("serve_line.zig");
 const round_graph = @import("round_graph.zig");
 
+/// The accepted settings of this rank; logging does not change the model or session.
+pub fn logStartup(m: *model.Model, pieces_floor: bool) void {
+    const comm: serve_line.Comm = if (m.session.roce != null or m.session.roce_multi != null)
+        .roce
+    else if (m.session.mail != null) .mailbox else .nccl;
+    const graphs = if (round_graph.current()) |rg| rg.split or rg.gate else |_| false;
+    serve_line.print(serve_line.resolved(pieces_floor, comm, graphs, m.f.opts.branches, startupEnv), startupLine);
+}
+
+fn startupEnv(name: [:0]const u8) ?[]const u8 {
+    return @import("sys").environment.Process.get(.{}, name);
+}
+
+fn startupLine(text: []const u8) void {
+    std.log.info("{s}", .{text});
+}
+
 pub const backends: []const []const u8 = &.{"cuda"};
 pub const families: []const api.Family = &.{.{ .model_type = "deepseek_v41", .formats = &.{"exl3"}, .raw_text = false }};
 
@@ -34,7 +51,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
-    if (@import("sys").experimental.refusal(o.model_type, @import("sys").getenv("TF_EXPERIMENTAL"))) |text| {
+    const experimental = @import("sys").environment.rawText("TF_EXPERIMENTAL");
+    if (std.mem.eql(u8, o.model_type, "deepseek_v4") or std.mem.eql(u8, o.model_type, "deepseek_v41")) {
+        _ = @import("sys").environment.parse("TF_EXPERIMENTAL", experimental) catch {
+            problem.* = @import("sys").experimental.deepseek_message;
+            return null;
+        };
+    }
+    if (@import("sys").experimental.refusal(o.model_type, experimental)) |text| {
         problem.* = text;
         return null;
     }
@@ -129,7 +153,7 @@ pub const Served = struct {
         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
         s.x.attach(&s.core);
         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
-        s.host = api.LaneHost.init(gpa, io, &s.core, .{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .name = "dsv41-cuda", .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows });
+        s.host = api.LaneHost.init(gpa, io, &s.core, .{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .name = "dsv41-cuda", .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null });
         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
         s.host.on_thread = .{ .ctx = m, .run = bindContext };
@@ -152,19 +176,7 @@ pub const Served = struct {
                 std.log.info("dsv41 rounds: {s}", .{sh.describe(&buf)});
             }
         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
-        // The settings a repeated-prompt A/B compares, resolved once; printing them changes nothing.
-        const serve_settings = serve_line.resolved(
-            if (s.sched) |sh| sh.p.s.floor != null else false,
-            std.c.getenv("TF_DSV41_PIECES_FLOOR") != null,
-            m.session.roce != null or m.session.roce_multi != null,
-            std.c.getenv("TF_ROCE") != null,
-            if (round_graph.current()) |rg| rg.split or rg.gate else |_| false,
-            std.c.getenv("TF_DSV41_ROUND_GRAPH") != null,
-            m.f.opts.branches,
-            std.c.getenv("TF_DSV41_BRANCHES") != null,
-        );
-        var serve_buf: [160]u8 = undefined;
-        std.log.info("{s}", .{serve_line.line(&serve_buf, serve_settings)});
+        logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
         s.lookup = null;
         const ls = try lookup.Settings.fromEnv();
         if (ls.plan) {
@@ -172,7 +184,7 @@ pub const Served = struct {
             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
             s.lookup = pl;
             s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
-            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s})", .{ ls.min_match, ls.max_rows, if (ls.lookup) "" else ", lookup off" });
+            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
         }
         try s.host.start();
         s.rec = Recorder.init(gpa, io, s.host.engine());

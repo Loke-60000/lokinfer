@@ -76,7 +76,7 @@ const Conn = struct {
         if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
         const fd: posix.socket_t = @intCast(rc);
         errdefer _ = posix.system.close(fd);
-        // sin_addr is network byte order: on the wire 127.0.0.1 is bytes 7f 00 00 01, which a little-endian u32 stores as 0x0100007f
+        // sin_addr is network byte order: 127.0.0.1 is bytes 7f 00 00 01, stored as 0x0100007f in a little-endian u32.
         const addr: posix.sockaddr.in = .{ .family = posix.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = 1 << 24 | 127 };
         const crc = posix.system.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
         if (posix.errno(crc) != .SUCCESS) return error.ConnectFailed;
@@ -170,7 +170,7 @@ const Conn = struct {
         }
     }
 
-    /// The closed probe: an event within 300 ms says the server kept the connection or tore it down; silence says open. poll, because a second setsockopt can fail on a reset socket.
+    /// Closed probe: event within 300 ms = kept/dropped, silence = open. Poll; a second setsockopt can fail on reset.
     fn probeClosed(self: *Conn) ![]const u8 {
         var pfd: [1]posix.pollfd = .{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
         const n = posix.poll(&pfd, 300) catch return "open";
@@ -507,6 +507,10 @@ pub fn main(init: std.process.Init) !void {
                     .why = if (term == .exited and term.exited == 0) &.{} else try init.arena.allocator().dupe([]const u8, &.{try std.fmt.allocPrint(init.arena.allocator(), "fake_serve did not exit 0 on SIGTERM", .{})}),
                 });
             } else if (std.mem.eql(u8, kind, "compare_log")) {
+                if (builtin.os.tag == .windows) {
+                    std.debug.print("SKIPPED lifecycle/request-log: the request log refuses Windows, where NTFS keeps access in ACLs\n", .{});
+                    continue;
+                }
                 const golden_log = try std.fmt.allocPrint(init.arena.allocator(), "{s}/{s}", .{ golden_dir, t.get("golden").?.string });
                 // a checkout with autocrlf gives the frozen log CRLF endings, the server writes LF: both compare as LF
                 const want = try std.mem.replaceOwned(u8, init.arena.allocator(), Io.Dir.cwd().readFileAlloc(io, golden_log, init.arena.allocator(), .limited(1 << 28)) catch "", "\r\n", "\n");

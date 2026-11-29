@@ -40,10 +40,12 @@ const Options = struct {
     input_scale: bool = false, // NVFP4 and MXFP8 linears also carry the W4A4 activation scale
     no_global: ?usize = null, // the tower index of an NVFP4 linear written without weight_scale_2
     swapped_scale: ?usize = null, // the tower index of a linear whose scale shape is [groups, rows]
+    short_codes: ?usize = null, // the tower index of a linear whose stored plane is a column narrower
     scale_two_on_mxfp8: bool = false,
     global_dtype: []const u8 = "F32",
     global_one: bool = false, // weight_scale_2 as shape [1] instead of a scalar
     stored_bf16: ?usize = null, // the tower index of a quantized linear stored as BF16 of the right shape instead
+    dense_all: bool = false, // every linear stored as BF16, as a floating-point tower's are
 };
 
 /// Seeded bytes; NaN codes and scales (0x7f, 0xff) are left out, e8m0 bytes stay within 2^-27 to 2^13.
@@ -89,7 +91,7 @@ fn build(a: std.mem.Allocator, built: *Built, o: Options) !void {
         const n = count(t.shape);
         const expected = try a.alloc(u16, n);
         errdefer a.free(expected);
-        if (t.form == .dense or o.stored_bf16 == id) {
+        if (t.form == .dense or o.dense_all or o.stored_bf16 == id) {
             const raw = try a.alloc(u16, n);
             defer a.free(raw);
             for (raw, 0..) |*v, i| v.* = fixture.value(id, i);
@@ -98,7 +100,8 @@ fn build(a: std.mem.Allocator, built: *Built, o: Options) !void {
             try built.expected.append(a, expected);
             continue;
         }
-        const rows, const k = .{ t.shape[0], t.shape[1] };
+        const rows = t.shape[0];
+        const k = t.shape[1];
         const groups = k / (if (t.form == .nvfp4) @as(usize, 16) else 32);
         const codes = try a.alloc(u8, if (t.form == .nvfp4) rows * k / 2 else rows * k);
         defer a.free(codes);
@@ -117,10 +120,11 @@ fn build(a: std.mem.Allocator, built: *Built, o: Options) !void {
             }, wide);
         } else for (wide, 0..) |*v, i| v.* = fp8.e4m3(codes[i]) * std.math.pow(f64, 2, @as(f64, @floatFromInt(scales[i / 32])) - 127);
         for (expected, wide) |*e, v| e.* = convert.bf16(@floatCast(v));
-        try built.expected.append(a, expected);
         const scale_shape: [2]usize = if (o.swapped_scale == id) .{ groups, rows } else .{ rows, groups };
         const stored_k = if (t.form == .nvfp4) k / 2 else k;
-        try add(a, built, name, if (t.form == .nvfp4) "U8" else "F8_E4M3", &.{ rows, stored_k }, codes);
+        const code_shape: [2]usize = if (o.short_codes == id) .{ rows, stored_k - 1 } else .{ rows, stored_k };
+        const code_bytes = if (o.short_codes == id) codes[0 .. rows * (stored_k - 1)] else codes;
+        try add(a, built, name, if (t.form == .nvfp4) "U8" else "F8_E4M3", &code_shape, code_bytes);
         var sn: [112]u8 = undefined;
         const scale_dtype = if (t.form == .nvfp4) "F8_E4M3" else if (o.e8m0_dtype) "F8_E8M0" else "U8";
         try add(a, built, try std.fmt.bufPrint(&sn, "{s}_scale", .{name}), scale_dtype, &scale_shape, scales);
@@ -129,6 +133,7 @@ fn build(a: std.mem.Allocator, built: *Built, o: Options) !void {
         if (t.form == .nvfp4 and o.no_global != id) try add(a, built, try std.fmt.bufPrint(&sn, "{s}_scale_2", .{name}), o.global_dtype, scalar, if (std.mem.eql(u8, o.global_dtype, "F32")) four else four[0..2]);
         if (t.form == .mxfp8 and o.scale_two_on_mxfp8) try add(a, built, try std.fmt.bufPrint(&sn, "{s}_scale_2", .{name}), "F32", &.{}, four);
         if (o.input_scale) try add(a, built, try std.fmt.bufPrint(&sn, "{s}.input_scale", .{name[0 .. name.len - ".weight".len]}), "F32", &.{}, four);
+        try built.expected.append(a, expected);
     }
 }
 
@@ -178,6 +183,10 @@ test "Qwen tower weights: a ModelOpt tower's MXFP8 and NVFP4 linears reach the s
     try loaded(.{});
 }
 
+test "Qwen tower weights: a tower of floating-point linears reaches the sink as stored" {
+    try loaded(.{ .dense_all = true });
+}
+
 test "Qwen tower weights: e8m0 scale dtype and the activation scales are accepted" {
     try loaded(.{ .e8m0_dtype = true, .input_scale = true, .global_one = true });
 }
@@ -187,6 +196,7 @@ test "Qwen tower weights: a quantized linear missing or mismatching its planes f
         .{ .o = .{ .no_global = 11 }, .err = error.MissingTensor, .logs = 1 },
         .{ .o = .{ .swapped_scale = 5 }, .err = error.UnexpectedTensor, .logs = 1 },
         .{ .o = .{ .swapped_scale = 17 }, .err = error.UnexpectedTensor, .logs = 1 },
+        .{ .o = .{ .short_codes = 5 }, .err = error.UnexpectedTensor, .logs = 1 },
         .{ .o = .{ .global_dtype = "F16" }, .err = error.UnexpectedTensor, .logs = 1 },
         .{ .o = .{ .scale_two_on_mxfp8 = true }, .err = error.UnusedVisionTensors, .logs = 2 },
     };

@@ -12,7 +12,7 @@ const Kv = @import("cuda_kv.zig").Kv;
 const Allocator = std.mem.Allocator;
 
 const words = 32; // the n-gram history, the position, whether the MTP head's rows follow
-const Words = extern struct { history: [2]i64, at: u64, head: u64 };
+const KeptWords = extern struct { history: [2]i64, at: u64, head: u64 };
 
 /// An engine's --kv-cache format (bf16 where it keeps none, as the host fakes).
 fn kvOf(e: anytype) Kv {
@@ -21,7 +21,7 @@ fn kvOf(e: anytype) Kv {
     return if (@hasField(S, "kv")) e.kv else .bf16;
 }
 
-/// The image's parts at `at`: words, DeltaNet tails and states, each attention piece by layer, the tail, the head's.
+/// The image's parts at `at`: words, then the state's own.
 pub fn partsOf(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
     try partsOfKv(.bf16, at, if (head) .bf16 else null, out, a);
 }
@@ -29,6 +29,11 @@ pub fn partsOf(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: All
 /// partsOf with the attention rows in format `kv` (--kv-cache) and the head's, when `head_kv` is not null, in its own.
 pub fn partsOfKv(kv: Kv, at: u32, head_kv: ?Kv, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
     try out.append(a, .{ .bytes = words });
+    try body(kv, at, head_kv, out, a);
+}
+
+/// DeltaNet tails and states, each attention piece by layer, the tail, the head's.
+fn body(kv: Kv, at: u32, head_kv: ?Kv, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
     try out.append(a, .{ .bytes = sh.linear * sh.conv });
     try out.append(a, .{ .bytes = sh.linear * sh.state });
     try attention(kv, at, sh.attn, out, a);
@@ -44,138 +49,92 @@ fn attention(kv: Kv, at: u32, layers: usize, out: *std.ArrayList(rows.image.Part
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at / sh.ratio) * sh.index_row, .row = sh.index_row, .per = sh.ratio });
 }
 
-/// The disk tier of a Flash Next namespace `F` (its Cuda backend is the prompt cache's target).
-pub fn Kept(comptime F: type) type {
+/// The disk tier's view of a Flash Next namespace `F` (native/cuda_kept.zig; its Cuda is the prompt cache's target).
+pub fn View(comptime F: type) type {
     return struct {
-        pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter, .whole = whole };
-        /// The states are one tensor rank's: --tp refuses --learn-conversations (native/cuda_refusal.zig).
-        pub const one_rank = true;
-
-        fn of(ptr: *anyopaque) *F.Cuda {
-            return @ptrCast(@alignCast(ptr));
-        }
+        pub const Target = F.Cuda;
+        pub const State = snap.Snap;
+        pub const Words = KeptWords;
+        pub const probe_seed: u64 = 0x666e;
+        pub const one_rank = true; // the states are one tensor rank's
 
         /// The formats of the attention rows and of the head's (null: this server does not draft) a state on disk holds:
         /// the engine's --kv-cache, and the head cache's a stream takes whenever it fits (cuda_mtp_draft.zig headPreferred).
-        pub fn formats(c: *const F.Cuda) struct { Kv, ?Kv } {
+        pub fn formats(c: *const Target) struct { Kv, ?Kv } {
             const kv = kvOf(c.engine);
             return .{ kv, if (c.head != null) @import("cuda_mtp_draft.zig").headPreferred(kv) else null };
         }
 
-        fn parts(ptr: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
-            const kv, const head_kv = formats(of(ptr));
-            try partsOfKv(kv, at, head_kv, out, a);
+        pub fn driver(c: *Target) *const cuda.Driver {
+            return c.engine.driver;
         }
 
-        fn copy(c: *F.Cuda, st: *snap.Snap, ranges: []const rows.image.Range, host: []u8, out: bool) !void {
-            const d = c.engine.driver;
-            // a later range's failure leaves earlier copies queued on `host`, which its caller then frees or reuses
-            errdefer cuda.completion.drain(d, c.stream, "a failed kept-state copy did not drain");
-            var w: Words = .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
-            var o: usize = 0;
-            for (ranges) |g| {
-                var off: usize = @intCast(g.off);
-                var len: usize = @intCast(g.len);
-                if (off + len > words + st.buf.len) return error.BadKeptRange;
-                if (off < words) {
-                    const n = @min(len, words - off);
-                    if (out) @memcpy(host[o..][0..n], std.mem.asBytes(&w)[off..][0..n]) else @memcpy(std.mem.asBytes(&w)[off..][0..n], host[o..][0..n]);
-                    o += n;
-                    off += n;
-                    len -= n;
-                }
-                if (len == 0) continue;
-                const dev = st.buf.ptr + off - words;
-                if (out) {
-                    try d.check(d.api.cuMemcpyDtoHAsync_v2(host[o..].ptr, dev, len, c.stream.handle), "cuMemcpyDtoHAsync");
-                } else try d.check(d.api.cuMemcpyHtoDAsync_v2(dev, host[o..].ptr, len, c.stream.handle), "cuMemcpyHtoDAsync");
-                o += len;
-            }
-            try c.stream.synchronize(); // `host` is the store's staging, reused by its next piece
-            if (out) return;
-            // a state read back stands where it was kept, with the head's rows as kept: else it restores nowhere
+        pub fn stream(c: *Target) cuda.Stream {
+            return c.stream;
+        }
+
+        pub fn buffers(st: *const State) [2]?cuda.DeviceBuffer {
+            return .{ st.buf, null };
+        }
+
+        pub fn drafts(c: *const Target) bool {
+            return c.head != null;
+        }
+
+        pub fn wordsOf(st: *const State) Words {
+            return .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
+        }
+
+        /// A state read back stands where it was kept, with the head's rows as kept: else it restores nowhere.
+        pub fn setWords(st: *State, w: Words) !void {
             if (w.at != st.at or w.head != @intFromBool(st.head)) return error.KeptWordsDiffer;
             st.history = w.history;
         }
 
-        fn gather(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
-            try copy(of(ptr), @ptrCast(@alignCast(saved)), ranges, out, true);
+        pub fn parts(c: *const Target, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
+            const kv, const head_kv = formats(c);
+            try body(kv, at, head_kv, out, a);
         }
 
-        fn scatter(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, in: []const u8) anyerror!void {
-            try copy(of(ptr), @ptrCast(@alignCast(saved)), ranges, @constCast(in), false);
+        pub fn save(c: *Target, s: *lanes.Stream, at: u32) !*State {
+            return @ptrCast(@alignCast(try F.snap_save(c, s, at)));
+        }
+
+        pub fn drop(c: *Target, st: *State) void {
+            F.snap_drop(c, st);
         }
 
         /// A device buffer for `at` tokens with the head's rows if this server drafts, filled by `scatter`.
-        fn blank(ptr: *anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
-            const c = of(ptr);
+        pub fn blank(c: *Target, at: u32) !*State {
             const kv, const head_kv = formats(c);
             const st = try c.gpa.create(snap.Snap);
             errdefer c.gpa.destroy(st);
             st.* = .{ .buf = try cuda.DeviceBuffer.alloc(c.engine.driver, snap.bytesKv(at, .full, kv, head_kv)), .at = at, .history = .{ 0, 0 }, .head = head_kv != null, .kv = kv, .head_kv = head_kv orelse .bf16 };
-            return @ptrCast(st);
+            return st;
         }
 
         /// A state from a stream that did not draft lacks the head's rows this server's parts name, and one whose head's
         /// rows are in another format (a stream near the full window keeps them in the main one): it stays off disk.
-        fn whole(ptr: *anyopaque, saved: api.prompt_cache.Saved) bool {
-            const st: *const snap.Snap = @ptrCast(@alignCast(saved));
-            return !st.paged and wholeSnap(of(ptr), st);
+        pub fn whole(c: *const Target, st: *const State) bool {
+            return !st.paged and wholeSnap(c, st);
         }
 
         /// A state of this server's rows: the head's in its format if it drafts, none if not, one rank's whole heads.
-        pub fn wholeSnap(c: *const F.Cuda, st: *const snap.Snap) bool {
+        pub fn wholeSnap(c: *const Target, st: *const snap.Snap) bool {
             const kv, const head_kv = formats(c);
             if (st.head != (head_kv != null) or st.rank_id != 0 or !st.heads.eql(.full) or st.kv != kv) return false;
             return if (head_kv) |hk| st.head_kv == hk else true;
         }
 
-        /// A fixed prompt's state at a mark inside its last chunk, hashed, and the prompt rate it took.
-        pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, target: *anyopaque) !struct { hash: u64, rate: f64 } {
-            const c = of(target);
-            var toks: [4096 + 40 + 7]u32 = undefined;
-            for (&toks, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
-            const Hook = struct {
-                c: *F.Cuda,
-                saved: ?*anyopaque = null,
-                failed: ?anyerror = null,
-                fn at(ptr: *anyopaque, s: *lanes.Stream, mark: u32) void {
-                    const p: *@This() = @ptrCast(@alignCast(ptr));
-                    p.saved = F.snap_save(p.c, s, mark) catch |e| {
-                        p.failed = e;
-                        return;
-                    };
-                }
-            };
-            var hook: Hook = .{ .c = c };
-            defer if (hook.saved) |saved| F.snap_drop(c, saved);
-            const marks = [_]u32{4136};
-            var s = try lanes.Stream.init(a, .{ .id = "probe", .prompt = &toks, .max_new = 1, .drafts = c.head != null, .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } } });
-            defer s.deinit(a);
-            const ns = pass: {
-                defer backend.vtable.release(backend.ptr, &s); // once, whether the pass, its wait or nothing failed
-                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
-                try backend.vtable.prefill(backend.ptr, &s);
-                try c.stream.synchronize();
-                break :pass std.Io.Clock.awake.now(io).toNanoseconds() - t0;
-            };
-            const saved = hook.saved orelse return hook.failed orelse error.ProbeUnmarked;
-            if (!whole(c, saved)) return error.ProbeUnmarked;
-            const st: *snap.Snap = @ptrCast(@alignCast(saved));
-            const bytes = try a.alloc(u8, words + st.buf.len);
-            try copy(c, st, &.{.{ .off = 0, .len = bytes.len }}, bytes, true);
-            return .{ .hash = std.hash.Wyhash.hash(0x666e, bytes), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
-        }
-
         /// What else the states depend on: whether the MTP head's rows are part of them, and the identities' files.
-        pub fn facts(target: *anyopaque) [2]u64 {
-            return .{ @intFromBool(of(target).head != null), if (of(target).engine.abl) |a| a.hash else 0 };
+        pub fn facts(c: *const Target) [2]u64 {
+            return .{ @intFromBool(c.head != null), if (c.engine.abl) |a| a.hash else 0 };
         }
 
         /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).
         pub const policy_domain = "flash-cuda-policy-v1";
-        pub fn policy(target: *anyopaque) [13]u64 {
-            return policyOf(of(target));
+        pub fn policy(target: anytype) [13]u64 {
+            return policyOf(@as(*const Target, @ptrCast(@alignCast(target))));
         }
     };
 }
@@ -184,7 +143,7 @@ pub fn Kept(comptime F: type) type {
 /// (Snap.paged). Its image is Kept's byte for byte, so a state either store wrote reads back into the other.
 pub fn SharedKept(comptime F: type) type {
     return struct {
-        pub const image: rows.Image = .{ .parts = Kept(F).image.parts, .gather = gather, .blank = blank, .blank_bytes = blankBytes, .scatter = scatter, .whole = whole };
+        pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .blank_bytes = blankBytes, .scatter = scatter, .whole = whole };
         /// The family the disk tier reads into: states it makes (blank) and drops when a read fails.
         pub const vtable: api.prompt_cache.Snapshots.VTable = .{ .bytes = blankBytes, .save = unsaved, .restore = unrestored, .drop = drop, .rows = &image };
 
@@ -199,8 +158,14 @@ pub fn SharedKept(comptime F: type) type {
         /// The pool's pages as one stream's table would map `ids`.
         fn pagesOf(c: *const F.Cuda, ids: []u32) Pages {
             const pool = c.kv.pool.?;
-            const kv, const head_kv = Kept(F).formats(c);
-            return .{ .base = pool.arena.ptr, .tokens = pool.layout.page_tokens, .ids = ids, .kv = kv, .head_kv = head_kv };
+            const kv, const head_kv = View(F).formats(c);
+            return .{ .base = pool.arena.buf.ptr, .tokens = pool.layout.page_tokens, .ids = ids, .kv = kv, .head_kv = head_kv };
+        }
+
+        /// The words, then View(F)'s parts: the image native/cuda_kept.zig gives a state in device buffers.
+        fn parts(ptr: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+            const kv, const head_kv = View(F).formats(of(ptr));
+            try partsOfKv(kv, at, head_kv, out, a);
         }
 
         fn gather(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
@@ -225,18 +190,23 @@ pub fn SharedKept(comptime F: type) type {
         fn blank(ptr: *anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
             const c = of(ptr);
             const pool = &c.kv.pool.?.pool;
-            const kv, const head_kv = Kept(F).formats(c);
+            const kv, const head_kv = View(F).formats(c);
             const st = try snap.prepare(c.gpa, c.engine.driver, at, .{ 0, 0 }, .full, kv, head_kv, true);
             errdefer snap.drop(c.gpa, c.stream, st);
             const w = try pool.gpa.create(kp.PagedState);
             errdefer pool.gpa.destroy(w);
             w.* = .{ .saved = st, .pages = try kp.holdBlob(pool.gpa, pool, try pageCount(c, at)) };
+            errdefer kp.dropBlob(pool.gpa, pool, &w.pages);
+            // a lazy arena maps a page as it is first used: the pages this read lands in, before any copy
+            const owner = c.kv.pool.?;
+            const pb = owner.layout.pageBytes();
+            for (w.pages) |id| try owner.arena.ensure(@as(u64, id) * pb, pb, c.stream.handle);
             return @ptrCast(w);
         }
 
         fn blankBytes(ptr: *anyopaque, at: u32) u64 {
             const c = of(ptr);
-            const kv, _ = Kept(F).formats(c);
+            const kv, _ = View(F).formats(c);
             const n = pageCount(c, at) catch 0;
             return snap.bytesKv(0, .full, kv, null) + n * c.kv.pool.?.layout.pageBytes();
         }
@@ -257,7 +227,7 @@ pub fn SharedKept(comptime F: type) type {
             const w = stateOf(saved);
             const st: *const snap.Snap = @ptrCast(@alignCast(w.saved));
             const n = pageCount(c, @intCast(st.at)) catch return false;
-            return st.paged and w.pages.len == n and Kept(F).wholeSnap(c, st);
+            return st.paged and w.pages.len == n and View(F).wholeSnap(c, st);
         }
 
         fn unsaved(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
@@ -293,7 +263,7 @@ pub fn copyPaged(d: *const cuda.Driver, stream: cuda.Stream, st: *snap.Snap, p: 
     var parts: std.ArrayList(rows.image.Part) = try .initCapacity(fba.allocator(), list.len);
     try partsOfKv(p.kv, @intCast(st.at), p.head_kv, &parts, fba.allocator());
     const pg = p.paged(d);
-    var w: Words = .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
+    var w: KeptWords = .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
     const run_state = sh.linear * (sh.conv + sh.state); // the tail's offset in a buffer without rows
     var o: usize = 0;
     for (ranges) |g| {
@@ -357,8 +327,10 @@ pub fn policyOf(c: anytype) [13]u64 {
         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
         e.chunk,
         e.busy_chunk,
-        @intFromBool(f.gdn_fused),
-        @intFromBool(f.hc_fuse),
+        // TF_FLASHNEXT_GDN_FUSED, and TF_FLASHNEXT_GDN_CHAIN_TPR in bit 1 (unset leaves the key as it was)
+        @intFromBool(f.gdn_fused) | @as(u64, @intFromBool(f.gdn_chain_tpr)) << 1,
+        // TF_FLASHNEXT_HC_FUSE, and TF_FLASHNEXT_READOUT_FUSED in bit 1
+        @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1,
         @intFromBool(f.in_pass),
         f.readout_rows,
         f.fact_rows,
@@ -434,53 +406,5 @@ test "the image's parts are cuda_snap.move's pieces in its order: sizes, offsets
         try std.testing.expectEqual(parts.items.len, i);
         try std.testing.expectEqual(@as(u64, snap.bytesKv(at, .full, kv, head)), moved);
         try std.testing.expectEqual(rows.image.imageBytes(parts.items), off);
-    };
-}
-
-/// A driver whose device copies, out or in, queue the first and refuse the next; `pending`: queued, not yet waited for.
-const OneCopy = struct {
-    var queued: usize = 0;
-    var pending: usize = 0;
-    fn queue() cuda.abi.Result {
-        if (queued == 1) return cuda.abi.error_not_ready; // check() returns NotReady for it, logging nothing
-        queued += 1;
-        pending += 1;
-        return cuda.abi.success;
-    }
-    fn toHost(_: ?*anyopaque, _: u64, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
-        return queue();
-    }
-    fn toDevice(_: u64, _: ?*const anyopaque, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
-        return queue();
-    }
-    fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
-        pending = 0;
-        return cuda.abi.success;
-    }
-};
-
-/// A Flash Next namespace whose Cuda has just the fields its image reads, and no MTP head.
-const Bare = struct {
-    pub const Cuda = struct { gpa: Allocator, engine: struct { driver: *const cuda.Driver }, head: ?*anyopaque = null, stream: cuda.Stream };
-};
-
-test "Flash Next completion: a kept state's copy out or in that fails part way drains the copies it queued" {
-    var d: cuda.Driver = undefined;
-    d.api.cuMemcpyDtoHAsync_v2 = OneCopy.toHost;
-    d.api.cuMemcpyHtoDAsync_v2 = OneCopy.toDevice;
-    d.api.cuStreamSynchronize = OneCopy.sync;
-    var c: Bare.Cuda = .{ .gpa = std.testing.allocator, .engine = .{ .driver = &d }, .stream = .{ .d = &d, .handle = @ptrFromInt(331) } };
-    var st: snap.Snap = .{ .buf = .{ .d = &d, .ptr = 1 << 20, .len = 1024 }, .at = 0, .history = .{ 0, 0 }, .head = false };
-    var host: [words + 1024]u8 = @splat(0);
-    const K = Kept(Bare);
-    // the words and half the state queue a copy; the driver refuses the other half, or that range runs past the state
-    for ([_]bool{ true, false }) |refused| for ([_]bool{ true, false }) |out| {
-        OneCopy.queued = 0;
-        OneCopy.pending = 0;
-        const ranges = [_]rows.image.Range{ .{ .off = 0, .len = words + 512 }, .{ .off = words + 512, .len = if (refused) 512 else 1024 } };
-        const got = if (out) K.image.gather(&c, &st, &ranges, &host) else K.image.scatter(&c, &st, &ranges, &host);
-        try std.testing.expectError(if (refused) error.NotReady else error.BadKeptRange, got);
-        try std.testing.expectEqual(@as(usize, 1), OneCopy.queued);
-        try std.testing.expectEqual(@as(usize, 0), OneCopy.pending); // the caller's `host` may go: nothing copies on it
     };
 }

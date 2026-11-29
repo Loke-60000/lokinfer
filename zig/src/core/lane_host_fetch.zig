@@ -52,14 +52,15 @@ fn disk(h: *LaneHost) ?*rows_store.Rows {
 fn writing(h: *LaneHost, q: *const api.Request) ?Name {
     if (h.cache) |s| return prefetch.writing(s, q.cacheKey(), q.chunks, h.spans(q));
     const s = h.shared.?;
-    return prefetch.writingPast(s.disk.?, s.have(q.cacheKey()), q.cacheKey(), &.{}, &.{}, null);
+    return prefetch.writingPast(s.disk.?, s.have(.salted(q.cacheKey(), q.cacheSalt())), q.cacheKey(), &.{}, &.{}, null);
 }
 
 /// The disk state a lookup of `q` would read back now, as that store's lookup chooses it.
 fn choose(h: *LaneHost, q: *const api.Request) ?usize {
     if (h.cache) |s| return prefetch.choose(s, q.cacheKey(), q.chunks, h.spans(q));
     const s = h.shared.?;
-    return s.diskChoice(q.cacheKey(), s.have(q.cacheKey()));
+    const key: @import("prompt_radix.zig").Query = .salted(q.cacheKey(), q.cacheSalt());
+    return s.diskChoice(key, s.have(key));
 }
 
 /// Whether queued `job` waits for its read: still going and inside the bound (the lock held).
@@ -87,7 +88,7 @@ fn named(h: *LaneHost, name: Name) bool {
 
 /// A request the host's lookup keys by its tokens alone (no pictures), as `lane_stream.open` looks it up.
 fn keyed(r: *const api.Request) bool {
-    return !r.promptOnly() and r.prompt_logprobs == null and !r.untaught and r.images.len == 0 and r.cacheKey().len > 0;
+    return !r.promptOnly() and r.prompt_logprobs == null and !r.untaught and r.images.len == 0 and r.audios.len == 0 and r.cacheKey().len > 0;
 }
 
 /// A read finished: the engine thread, perhaps idle with every queued request waiting, looks again.

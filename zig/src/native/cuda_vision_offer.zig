@@ -19,11 +19,11 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
     if (comptime T == qwen35.native.vision.Vision) {
         // the template writes Qwen's vision_start and vision_end around the image token itself
         const image = x.shared.image_token;
-        return .{ .ctx = x, .prepare = prepare, .image_token = image, .markers = &x.markers, .image_tokens = x.limits.image_tokens, .max_images = x.limits.max_images, .explain = T.explain };
+        return .{ .ctx = x, .prepare = prepare, .image_token = image, .markers = &x.markers, .image_tokens = x.limits.image_tokens, .max_images = x.limits.max_images, .image_share = if (open) |o| o.image_share else .request, .explain = T.explain };
     }
     // a template that writes each image's begin and end itself: the server expands the image token alone
     const wrap: ?[2]u32 = if (@hasDecl(T, "template_wraps")) null else .{ x.marks.open, x.marks.close };
-    var out: api.Vision = .{ .ctx = x, .prepare = prepare, .image_token = x.marks.image, .markers = &x.mark_ids, .wrap = wrap, .image_tokens = x.limits.image_tokens, .max_images = x.limits.max_images, .explain = T.explain };
+    var out: api.Vision = .{ .ctx = x, .prepare = prepare, .image_token = x.marks.image, .markers = &x.mark_ids, .wrap = wrap, .image_tokens = x.limits.image_tokens, .max_images = x.limits.max_images, .image_share = if (open) |o| o.image_share else .request, .explain = T.explain };
     if (comptime @hasDecl(T, "part_type")) out.part_type = T.part_type; // the template's name for an image part
     if (comptime T == nemotron.native.vision.Vision) {
         // video: the checkpoint's temporal projection, and a reserved token for the template's `<video>`
@@ -115,7 +115,7 @@ fn omniVideo(ctx: *anyopaque, a: Allocator, src: api.VideoSource, max_tokens: u3
 
 /// The device bytes a family's tower takes beside its text weights on this rank, 0 without --vision.
 pub fn weightBytes(comptime F: type, a: Allocator, io: std.Io, o: api.Open) !u64 {
-    if (comptime @hasDecl(F, "visionBytes")) if (o.vision != null and o.rank == 0) return F.visionBytes(a, io, o.dir);
+    if (comptime @hasDecl(F, "visionBytes")) if (o.vision != null) return F.visionBytes(a, io, o.dir, o.rank, o.tp); // its holder's rank
     return 0;
 }
 
@@ -156,6 +156,8 @@ test "a tower whose template writes its own markers gets no wrapper; other tower
 }
 
 test "actual offer prepares bounded video and plans mixed rows through the shared Vision owner" {
+    const Vision = nemotron.native.vision.Vision;
+    const Span = @typeInfo(@FieldType(Vision, "spans")).pointer.child;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -178,6 +180,7 @@ test "actual offer prepares bounded video and plans mixed rows through the share
             const pixels: [64 * 64 * 3]u8 = @splat(1);
             for (indices, 0..) |_, i| try sink.take(sink.ctx, i, &pixels, 64, 64, 64 * 3);
         }
+        fn encode(_: *anyopaque, _: @FieldType(nemotron.Engine, "stream"), _: []const api.Image, _: []const Span, _: *const @FieldType(Vision, "rows")) anyerror!void {}
     };
     var dummy: u8 = 0;
     const prepared = try held.video.?.prepare(held.ctx, a, .{ .frames = 30, .rate_num = 30, .rate_den = 1, .width = 64, .height = 64, .ctx = &dummy, .decode = Fake.decode }, 512, 256);
@@ -191,13 +194,19 @@ test "actual offer prepares bounded video and plans mixed rows through the share
         .{ .pixels = group.pixels, .gh = group.gh, .gw = group.gw, .tokens = group.tokens, .at = 10 },
         .{ .pixels = group.pixels, .gh = group.gh, .gw = group.gw, .tokens = group.tokens, .at = 400 },
     };
-    try std.testing.expectError(error.RowShape, v.begin(undefined, &images, 0));
+    v.encoder = .{ .ctx = &dummy, .encode = Fake.encode };
+    try v.begin(undefined, &images, 0);
     try std.testing.expectEqual(@as(usize, 2), v.spans.len);
     try std.testing.expectEqual(@as(u32, 256), v.spans[1].row);
-    try std.testing.expectError(error.RowShape, v.begin(undefined, &images, 300));
+    try v.begin(undefined, &images, 300);
     try std.testing.expectEqual(@as(usize, 1), v.spans.len);
     try std.testing.expectEqual(@as(u32, 1), v.spans[0].image);
     try std.testing.expectEqual(@as(u32, 0), v.spans[0].row);
+    v.encoder = null;
+    for ([_]usize{ 0, 300 }) |from| {
+        try std.testing.expectError(error.RowShape, v.begin(undefined, &images, from));
+        try std.testing.expectEqual(@as(usize, 0), v.spans.len);
+    }
     try std.testing.expect(offer(@as(?*nemotron.native.vision.Vision, null), null) == null);
 }
 
@@ -237,4 +246,22 @@ test "actual Qwen offer keeps its image_url type and template-owned markers" {
     try std.testing.expectEqual(@as(u32, 57), held.image_token);
     try std.testing.expectEqualSlices(u32, &q.markers, held.markers);
     try std.testing.expect(held.wrap == null and held.video == null);
+}
+
+/// Info.audio for a family's audio encoder (Nemotron 3.5 Transcribe's): its WAV prepare, locator and limits.
+pub fn audio(x: ?*nemotron.audio.Audio) ?api.AudioOffer {
+    const a = x orelse return null;
+    if (a.encoder == null) return null;
+    const prepare = struct {
+        fn f(ctx: *anyopaque, al: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedAudio {
+            _ = ctx;
+            var p = try nemotron.audio.prepare(al, bytes);
+            if (p.rows > max_tokens) {
+                p.deinit(al);
+                return error.AudioTooLong;
+            }
+            return .{ .samples = p.samples, .tokens = p.rows, .hash = p.hash };
+        }
+    }.f;
+    return .{ .ctx = a, .prepare = prepare, .locator = "<|audio|>", .audio_tokens = a.rows.limit, .max_audios = nemotron.audio.max_clips };
 }

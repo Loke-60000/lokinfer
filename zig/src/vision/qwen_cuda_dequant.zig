@@ -1,5 +1,4 @@
-//! ModelOpt's quantized vision linears (MXFP8, NVFP4) decoded on the host to the bf16 the CUDA tower reads.
-//! The arithmetic is the Python helper's: fp32 products rounded once to bf16, nearest even.
+//! ModelOpt's MXFP8 and NVFP4 vision linears decode on the host to bf16, fp32 products rounded once, nearest even.
 const std = @import("std");
 const core = @import("core");
 const convert = core.quant.convert;

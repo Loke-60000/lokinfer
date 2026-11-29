@@ -6,8 +6,8 @@ const parts = @import("cuda_batch_state.zig");
 
 /// Marks inside a chunk kept without cutting the pass (TF_FLASHNEXT_KEEP_INPASS=0: cut there), read once at load.
 pub fn keepInPass() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_KEEP_INPASS") orelse return true;
-    return !std.mem.eql(u8, std.mem.span(v), "0");
+    // the startup check refused every malformed value already, so a plain default stands here
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_KEEP_INPASS", true) catch true;
 }
 
 pub fn Snaps(comptime Cuda: type) type {
@@ -31,10 +31,9 @@ pub fn Snaps(comptime Cuda: type) type {
             var n: usize = 0;
             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
             const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
-            const paged = self.kv.prompts != null; // the store keeps the rows as pages: a state holds the rest
             for (marksOf(self, s, l)) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
-                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null, paged)) |p| {
+                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null, pagedAt(self, m))) |p| {
                         l.prepared[n] = p;
                         marks[n] = .{ .at = m, .base = p.buf.ptr, .rows = p.rows() };
                         n += 1;
@@ -59,8 +58,12 @@ pub fn Snaps(comptime Cuda: type) type {
         /// nothing, and the pass goes on.
         pub fn keep(self: *Cuda, s: *lanes.Stream, l: anytype, at: usize) void {
             const pr = self.kv.prompts orelse return;
-            const key = @import("core").kv_prompts.cacheKey(s) orelse return;
-            if (self.kv.pool.?.keep(pr, &l.seq, key, at, @ptrCast(s))) |whole| {
+            const kp = @import("core").kv_prompts;
+            var q: kp.Query = .of(kp.cacheKey(s) orelse return);
+            const ims = kp.imagesOf(self.gpa, s.images) catch return;
+            defer self.gpa.free(ims);
+            q.images = ims;
+            if (self.kv.pool.?.keep(pr, &l.seq, q, at, @ptrCast(s))) |whole| {
                 if (whole) l.kept += 1;
             } else |e| std.log.warn("flashnext: prompt pages not kept: {s}", .{@errorName(e)});
         }
@@ -77,10 +80,16 @@ pub fn Snaps(comptime Cuda: type) type {
             return @ptrCast(@alignCast(ptr));
         }
 
+        /// TF_KV_SHARE: whether a state at `at` leaves its rows on the store's pages; one below the first page holds them.
+        fn pagedAt(self: *const Cuda, at: usize) bool {
+            const pool = self.kv.pool orelse return false;
+            return self.kv.prompts != null and at % pool.layout.page_tokens == 0;
+        }
+
         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
             const self = of(ptr);
             // TF_KV_SHARE: the rows are the store's pages, a state the rest (the layout's slot)
-            if (self.kv.prompts != null) return snap.bytesKv(0, self.engine.heads, self.engine.kv, null);
+            if (pagedAt(self, at)) return snap.bytesKv(0, self.engine.heads, self.engine.kv, null);
             // a state is sized by the larger head cache a stream may hold (bf16, cuda_mtp_draft.zig headFormat)
             return snap.bytesKv(at, self.engine.heads, self.engine.kv, if (self.head != null) .bf16 else null);
         }
@@ -99,7 +108,22 @@ pub fn Snaps(comptime Cuda: type) type {
             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
             if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
-            return try snap.saveAs(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null, self.kv.prompts != null);
+            return try snap.saveAs(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null, pagedAt(self, at));
+        }
+
+        /// The kept state the stream's reuse names, restored when it fits: the prompt pass starts there.
+        pub fn resumeKept(self: *Cuda, s: *lanes.Stream, l: anytype, len: usize) !void {
+            const saved = s.reuse.saved orelse return;
+            const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+            if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
+                s.reuse_failed = true;
+            } else if (if (self.ranks) |r| r.restore(&l.seq, if (l.draft) |*d| d else null, kept) else snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, kept)) |_| {
+                l.filled = kept.at;
+                s.cached = @intCast(kept.at);
+            } else |err| switch (err) {
+                error.SequenceTooShort, error.NoHeadState => s.reuse_failed = true,
+                else => return err,
+            }
         }
 
         pub fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) anyerror!void {
@@ -107,7 +131,10 @@ pub fn Snaps(comptime Cuda: type) type {
             const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
             const l = try self.lane(s);
             if (self.ranks) |r| return r.restore(&l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
-            try snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
+            const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+            // TF_KV_SHARE: a state below the first page brings its rows, so the lane's pages come first (it adopts none)
+            if (kept.rows() > 0 and self.kv.prompts != null) try self.kv.pool.?.cover(&l.seq, l.seq.cap, &.{});
+            try snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, kept);
         }
 
         pub fn drop(ptr: *anyopaque, saved: *anyopaque) void {

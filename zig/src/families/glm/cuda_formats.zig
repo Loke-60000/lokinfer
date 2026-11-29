@@ -42,7 +42,7 @@ pub fn of(declared: Declared, stored: Stored) Refusal!Format {
         .mixed => |r| if (r) |recipe| switch (recipe) {
             .nvfp4, .w4a16_nvfp4 => f == .nvfp4,
             .nvfp4_csf => f == .nvfp4_csf,
-            .nvfp4_csf0 => f == .nvfp4_csf0,
+            .nvfp4_csf0, .nvfp4_nz5 => f == .nvfp4_csf0,
             .mxfp8 => f == .mxfp8,
             .fp8_pb_wo => f == .fp8_pb,
             // per-tensor FP8 with a static input scale (#1145's Qwen recipe): GLM's lanes read no such projection
@@ -188,11 +188,11 @@ pub fn metaOf(t: *const core.checkpoint.Tensor) Meta {
 pub const Part = struct { rel: []const u8, rows: ?[2]usize = null, cols: ?[2]usize = null };
 
 /// Layer `i`'s projection `name` of `parts` stacked, as `cut` reads them.
-pub fn cutProj(L: anytype, comptime prefix: []const u8, i: u32, parts: []const Part, wants: []const Format, comptime name: []const u8) !projection.Proj {
+pub fn cutProj(L: anytype, prefix: []const u8, i: u32, parts: []const Part, wants: []const Format, comptime name: []const u8) !projection.Proj {
     var bufs: [3][192]u8 = undefined;
     var mods: [3][]const u8 = undefined;
     if (parts.len == 0 or parts.len > bufs.len) return error.UnreadableFormat; // a tensor, [q_a | kv_a], [q | k | v]
-    for (parts, 0..) |q, j| mods[j] = try std.fmt.bufPrint(&bufs[j], prefix ++ "layers.{d}.{s}", .{ i, q.rel });
+    for (parts, 0..) |q, j| mods[j] = try std.fmt.bufPrint(&bufs[j], "{s}layers.{d}.{s}", .{ prefix, i, q.rel });
     return cut(L, L.ck, mods[0..parts.len], parts, wants, name, .{i});
 }
 
@@ -301,7 +301,11 @@ pub fn describe(buf: []u8, module: []const u8, declared: Declared, stored: Store
 /// The entry's check (modelopt.admitRecipes), its table dropped: weights.load reads it again beside the tensors.
 pub fn admit(gpa: std.mem.Allocator, config_json: []const u8, why: *core.modelopt.Why) !void {
     var recipes = try core.modelopt.admitRecipes(gpa, config_json, why);
-    recipes.deinit();
+    defer recipes.deinit();
+    if (recipes.has(.nvfp4_csf0) and recipes.has(.nvfp4_nz5)) {
+        why.set("ModelOpt MIXED_PRECISION: csf0_v1 modules as both NVFP4 and NVFP4_NZ5, whose codes an engine reads one way", .{});
+        return error.UnsupportedQuant;
+    }
 }
 
 /// A routed expert's NVFP4 linear as read: plain scales, csf_32x2_v1's to decode, csf0_v1's; else refused by name.

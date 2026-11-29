@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const mtp = @import("cuda_mtp.zig");
+const mtp_draft = @import("cuda_mtp_draft.zig");
 const lanes = @import("lanes");
 
 const vocab = wt.vocab;
@@ -17,8 +18,8 @@ pub const topk_max: usize = 64;
 
 /// On by default (the same draws); TF_FLASHNEXT_GPU_TOPK=0 downloads whole rows.
 pub fn on() bool {
-    const v = std.c.getenv("TF_FLASHNEXT_GPU_TOPK") orelse return true;
-    return !std.mem.eql(u8, std.mem.span(v), "0");
+    // the startup check refused every malformed value already, so a plain default stands here
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_GPU_TOPK", true) catch true;
 }
 
 /// Whether a draw under `s` can read fn_row_topk's candidates instead of its whole row.
@@ -58,7 +59,7 @@ pub fn pick(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp
 }
 
 // Failure-only downloads leave the normal row selection and graph captures unchanged.
-fn badRow(st: cuda.Stream, d: *mtp.Draft, best: [4]f32, batched: bool, scores: u64, n: usize) void {
+pub fn badRow(st: cuda.Stream, d: *mtp.Draft, best: [4]f32, batched: bool, scores: u64, n: usize) void {
     var input: [wt.wide]u16 = undefined;
     const input_ok: ?bool = if (download(st, std.mem.sliceAsBytes(&input), d.out.ptr)) |_| finite(&input) else |_| null;
     const row = d.host[0..n];
@@ -73,11 +74,11 @@ fn finite(row: []const u16) bool {
 
 /// The candidates of `rows` rows of `v` scores `ld` apart, k a row, into d.best past its best values, then to d.host.
 fn candidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v: usize, ld: usize, rows: usize, k: usize) !struct { vals: []u16, cols: []i32 } {
-    const tv = d.best.ptr + max_rows * 16;
-    const tc = tv + max_rows * topk_max * 2;
+    const tv = d.best.ptr + mtp_draft.valsAt(d.layout.rows);
+    const tc = d.best.ptr + mtp_draft.colsAt(d.layout.rows);
     try h.topk(st, scores, v, ld, rows, k, tv, tc);
     const vals = d.host[0 .. rows * k];
-    const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, std.mem.sliceAsBytes(d.host[max_rows * topk_max ..][0 .. 2 * rows * k])));
+    const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, std.mem.sliceAsBytes(d.host[d.layout.rows * topk_max ..][0 .. 2 * rows * k])));
     try st.synchronize();
     try copyReady(st, std.mem.sliceAsBytes(vals), tv);
     try copyReady(st, std.mem.sliceAsBytes(cols), tc);
@@ -94,7 +95,7 @@ pub fn pickHead(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: 
 }
 
 /// A verify failure names its own row; the head's stream activations are not a verify input capture.
-fn badVerify(d: *const mtp.Draft, row: usize, best: ?[4]f32, row_ok: ?bool, masked: bool) void {
+pub fn badVerify(d: *const mtp.Draft, row: usize, best: ?[4]f32, row_ok: ?bool, masked: bool) void {
     const top: ?f32 = if (best) |b| b[0] else null;
     const lse: ?f32 = if (best) |b| b[1] else null;
     std.debug.print("Flash Next ProposalNonfinite stream={s} kind=verify row={d} rows={d} len={d} cap={d} top={?} lse={?} cache={s} input=not_captured scores={s} row_finite={?}\n", .{ d.label, row, d.rows, d.len, d.cap, top, lse, if (d.pooled_lane) "pool" else "own", if (masked) "masked" else "raw", row_ok });
@@ -109,11 +110,18 @@ fn checkBest(st: cuda.Stream, d: *mtp.Draft, rows: ?[]const u16) !void {
     };
 }
 
+/// Whether draws reduces the window's rows to their best first: no masks, and greedy or an unusable sampling.
+pub fn bestFirst(sm: ?Sampling, masks: []const u32) bool {
+    return masks.len == 0 and (!mtp.isSampled(sm) or !usable(sm.?));
+}
+
 /// The window's rows drawn at their keyed positions (fed0 + 1 + r), each within its `masks` row if any.
 pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, sm: ?Sampling, masks: []const u32, out: []u32) !void {
     const n = d.rows;
     var pending: [max_rows]u32 = undefined;
-    if (masks.len == 0) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
+    const queued = d.best_queued; // TF_FLASHNEXT_GRAPH_TAIL: the verify's graph queued this best already
+    d.best_queued = false;
+    if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
     if (!mtp.isSampled(sm) and masks.len == 0) {
         try st.synchronize();
         try checkBest(st, d, null);
@@ -124,9 +132,10 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
     if (masks.len == 0) if (sm) |s| if (usable(s)) {
         const k: usize = s.top_k;
         const c = try candidates(h, st, d, d.logits.ptr, vocab, vocab, n, k);
-        try checkBest(st, d, null);
         for (pending[0..n], 0..) |*t, r| t.* = drawTopk(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, s) catch |err| {
-            if (err == error.ProposalNonfinite) badVerify(d, r, d.best_host[r * 4 ..][0..4].*, null, false);
+            if (err == error.ProposalNonfinite) {
+                try badCandidates(h, st, d, r);
+            }
             return err;
         };
         @memcpy(out[0..n], pending[0..n]);
@@ -163,4 +172,22 @@ fn copyReady(st: cuda.Stream, dst: []u8, src: u64) !void {
 fn download(st: cuda.Stream, dst: []u8, src: u64) !void {
     try st.synchronize();
     try copyReady(st, dst, src);
+}
+
+/// Diagnostic reductions are only queued after a top-k sentinel refuses a verify row.
+pub fn badCandidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, row: usize) !void {
+    try h.best(st, d.logits.ptr, vocab, vocab, d.rows, d.best.ptr);
+    try download(st, std.mem.sliceAsBytes(d.best_host[0 .. 4 * d.rows]), d.best.ptr);
+    badVerify(d, row, d.best_host[row * 4 ..][0..4].*, null, false);
+}
+
+/// Device-free draft draw over the same reduced best and full top-k set as the per-stream path.
+pub fn pickFrom(h: *const mtp.Head, a: std.mem.Allocator, best: [4]f32, vals: []const u16, cols: []const i32, position: u64, sm: ?Sampling) !Pick {
+    const tok = try h.view().pickBest(best);
+    if (!mtp.isSampled(sm)) return .{ .token = tok, .prob = @exp(@as(f64, best[0]) - @as(f64, best[1])) };
+    if (!usable(sm.?)) return error.ProposalScoreShape;
+    const sampled = try drawTopk(a, vals, cols, h.ids, position, sm.?);
+    for (vals, cols) |v, col| if (h.ids[@intCast(col)] == sampled)
+        return .{ .token = sampled, .prob = @exp(@as(f64, mtp.promote(v)) - @as(f64, best[1])) };
+    return .{ .token = sampled, .prob = 0 };
 }

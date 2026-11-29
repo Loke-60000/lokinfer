@@ -3,6 +3,7 @@ const std = @import("std");
 const platform = @import("sys");
 const file = @import("rows_file.zig");
 const chain = @import("rows_chain.zig");
+const seal = @import("rows_seal.zig");
 const Span = @import("cache_modes.zig").Span;
 const Want = @import("rows_write_sync.zig").Want;
 pub const allocator = std.heap.page_allocator;
@@ -54,6 +55,7 @@ pub const Promised = std.AutoHashMapUnmanaged(chain.Stem, void);
 pub const Worker = struct {
     dir: [:0]u8,
     io: file.IO,
+    key: ?seal.Key,
     limit: u64,
     used: u64 = 0,
     slots: [max_jobs]?*Job = @splat(null),
@@ -64,12 +66,12 @@ pub const Worker = struct {
     refs: std.atomic.Value(u32) = .init(2),
     thread: std.Thread,
 
-    pub fn open(dir: []const u8, limit: u64, io: file.IO) !*Worker {
+    pub fn open(dir: []const u8, limit: u64, io: file.IO, key: ?seal.Key) !*Worker {
         const w = try allocator.create(Worker);
         errdefer allocator.destroy(w);
         const owned = try allocator.dupeSentinel(u8, dir, 0);
         errdefer allocator.free(owned);
-        w.* = .{ .dir = owned, .io = io, .limit = limit, .thread = undefined };
+        w.* = .{ .dir = owned, .io = io, .key = key, .limit = limit, .thread = undefined };
         w.thread = try std.Thread.spawn(.{}, run, .{w});
         return w;
     }
@@ -244,7 +246,7 @@ pub const Worker = struct {
         for (j.files) |*f| {
             if (!w.valid(j)) return error.Cancelled;
             const ext: []const u8 = if (f.trailer.kind == @backingInt(file.Kind.state)) ".st" else ".blk";
-            f.writer = try file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id);
+            f.writer = try file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id, w.key);
             const out = &f.writer.?;
             out.io = w.io;
             var off: usize = 0;
@@ -256,7 +258,7 @@ pub const Worker = struct {
             }
             if (!w.valid(j)) return error.Cancelled;
             f.bytes = try out.seal(f.trailer, f.meta, true);
-            if (j.verify) try verifyFile(f);
+            if (j.verify) try if (w.key) |k| verifySealed(f, k) else verifyFile(f);
         }
         if (!w.valid(j)) return error.Cancelled;
     }
@@ -298,7 +300,7 @@ pub fn wallMs() i64 {
 fn verifyFile(f: *const File) !void {
     const w = &f.writer.?;
     const path = w.tmp[0..w.tmp_len :0];
-    var o = file.open(path, if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name) catch return error.VerifyFailed;
+    var o = file.open(path, if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name, null) catch return error.VerifyFailed;
     defer o.close();
     var expected = f.trailer;
     expected.payload = f.payload.len;
@@ -316,6 +318,26 @@ fn verifyFile(f: *const File) !void {
     var offset: u64 = 0;
     try compare(fd, f.payload, &offset);
     for (f.meta) |m| try compare(fd, m, &offset);
+}
+
+/// A sealed file read back as the store reads it, its plaintext compared with what was staged.
+fn verifySealed(f: *const File, key: seal.Key) !void {
+    const w = &f.writer.?;
+    var o = file.open(w.tmp[0..w.tmp_len :0], if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name, key) catch return error.VerifyFailed;
+    defer o.close();
+    if (o.trailer.payload != f.payload.len) return error.VerifyFailed;
+    const stage = try file.stage(allocator, f.payload.len);
+    defer allocator.free(stage);
+    const got = file.payload(&o, stage) catch return error.VerifyFailed;
+    if (!std.mem.eql(u8, got, f.payload)) return error.VerifyFailed;
+    const m = file.meta(&o, allocator) catch return error.VerifyFailed;
+    defer allocator.free(m);
+    var at: usize = 0;
+    for (f.meta) |piece| {
+        if (m.len - at < piece.len or !std.mem.eql(u8, m[at..][0..piece.len], piece)) return error.VerifyFailed;
+        at += piece.len;
+    }
+    if (at != m.len) return error.VerifyFailed;
 }
 
 fn compare(fd: c_int, bytes: []const u8, offset: *u64) !void {
@@ -348,7 +370,7 @@ fn job(id: u64, wants: []Want, files: []File) Job {
 }
 
 fn threadless() Worker {
-    return .{ .dir = undefined, .io = .{}, .limit = 1 << 20, .thread = undefined };
+    return .{ .dir = undefined, .io = .{}, .key = null, .limit = 1 << 20, .thread = undefined };
 }
 
 test "rows io: jobs are run and taken in the order they were staged, whatever slot each holds" {

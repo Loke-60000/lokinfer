@@ -417,16 +417,55 @@ test "a run no free gap holds: the store evicts idle states until one opens up, 
     }
     p.finish(&a); // free: 0, 2, 3, 5; the store's: 1 and 4
     try expectEqual(@as(?u32, null), p.findRun(3));
-    try expect(p.runFits(3) and !p.runFits(7));
+    try expect(!p.runFits(3)); // no store to evict them yet
     var b: Lease = .{};
     try p.promise(&b, 3);
     try expectEqual(@as(?u32, null), p.claimRun(&b, 3)); // no store asked yet: it waits
     try p.joinReclaim(.{ .ctx = &store, .call = Kept.call });
+    try expect(p.runFits(3) and !p.runFits(7));
     try expectEqual(@as(?u32, 3), p.claimRun(&b, 3)); // page 4 evicted, page 1 still kept
     try expectEqual(@as(usize, 1), store.held.items.len);
     p.releaseRun(3, 3);
     p.finish(&b);
     p.release(store.held.pop().?);
+    try expect(p.idle());
+}
+
+test "runFits counts only the pages a store's eviction frees: a disk read's held page blocks the run, as in claimRun" {
+    var p = try Pool.init(std.testing.allocator, 3, 1);
+    defer p.deinit();
+    const Tree = struct {
+        pool: *Pool,
+        held: std.ArrayList(u32) = .empty,
+        fn call(ctx: *anyopaque, want: usize) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            while (s.pool.available() < want) s.pool.release(s.held.pop() orelse return false);
+            return true;
+        }
+        fn frees(ctx: *anyopaque, id: u32) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return std.mem.indexOfScalar(u32, s.held.items, id) != null;
+        }
+    };
+    var store: Tree = .{ .pool = &p };
+    defer store.held.deinit(std.testing.allocator);
+    try p.joinReclaim(.{ .ctx = &store, .call = Tree.call, .frees = Tree.frees });
+    var a: Lease = .{};
+    try p.promise(&a, 3);
+    try p.cover(&a, 3, null);
+    p.retain(1); // a disk read's page: the store holds it outside its tree until the read is done
+    p.retain(2);
+    try store.held.append(std.testing.allocator, 2);
+    p.finish(&a); // free: 0; the tree's: 2; the read's: 1
+    try expect(!p.runFits(2)); // no eviction frees page 1
+    var b: Lease = .{};
+    try p.promise(&b, 2);
+    try expectEqual(@as(?u32, null), p.claimRun(&b, 2));
+    try store.held.append(std.testing.allocator, 1); // the read's state goes in the tree
+    try expect(p.runFits(2));
+    try expectEqual(@as(?u32, 1), p.claimRun(&b, 2));
+    p.releaseRun(1, 2);
+    p.finish(&b);
     try expect(p.idle());
 }
 
@@ -584,4 +623,13 @@ test "TF_KV_SHARE's slots alone (GLM): the cache keeps the slots it holds, the n
     many.snaps = 100;
     many.cache = 16 * g;
     try expectEqual(@as(usize, kv.most_snaps), (try kv.plan(glm, many)).snaps);
+}
+
+test "kv safety: Qwen flag-unset plan keeps main's window and run figures at one and eight streams" {
+    const l: kv.Layout = .{ .fixed_bytes = 32, .token_bytes = 2, .page_tokens = 16, .snap_bytes = 0, .run_bytes = 64 };
+    for ([_]u32{ 1, 8 }) |lanes| for ([_]bool{ false, true }) |all| {
+        const p = try kv.plan(l, .{ .room = 10000, .engine = 0, .lanes = lanes, .fixed = true, .window = 128, .engine_paged = all });
+        const expected: usize = if (lanes == 1) (if (all) 8 else 0) else (if (all) 78 else 70);
+        try expectEqual(kv.Plan{ .lanes = lanes, .snaps = 0, .copied = 0, .pages = expected }, p);
+    };
 }

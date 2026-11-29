@@ -422,7 +422,7 @@ pub const Copy = struct {
 
 // --- mm_argmax: the greedy draw over a bf16 logits row, ties to the lower id ---------------------------------------
 
-/// mm_better: NaN beats any number (the lower id among NaNs), else the larger value, ties to the lower id.
+/// tf_bf16_argmax_better (core/bf16_argmax.metal): NaN first (lower id among NaNs), then larger, ties to the lower id.
 fn better(v: f32, i: usize, best: f32, at: usize) bool {
     if (std.math.isNan(v)) return !std.math.isNan(best) or i < at;
     if (std.math.isNan(best)) return false;
@@ -545,8 +545,8 @@ pub const Suite = struct {
             if (!wanted(only, Copy.spec(narrow).name)) continue;
             const x = try s.a.create(Copy);
             x.* = try Copy.init(s.a, s.device, s.queue, narrow);
-            try s.copies.append(s.a, x);
-            try s.kernels.append(s.a, x.kernel());
+            errdefer x.deinit();
+            try @import("contract").register(s.a, &s.copies, &s.kernels, x, x.kernel());
         }
         s.argmax = try s.one(Argmax, only);
         s.rows = .{ .a = s.a, .device = s.device, .queue = s.queue, .kernels = s.kernels };

@@ -4,18 +4,7 @@ using namespace metal;
 
 struct mm_args { uint rows, width, heads, dim, pos, stride, bits, group; float eps, alpha, limit, scale; };
 
-// Row r of residual R = dequantized affine embedding row ids[r]: bf16(scale * q + bias), held in fp32.
-[[kernel]] void mm_embed(const device uint* ids [[buffer(0)]], const device uint* W [[buffer(1)]],
-    const device bfloat* S [[buffer(2)]], const device bfloat* B [[buffer(3)]], constant mm_args& a [[buffer(4)]],
-    device float* R [[buffer(5)]], uint2 p [[thread_position_in_grid]]) {
-  if (p.x >= a.width || p.y >= a.rows) return;
-  const size_t row = ids[p.y];
-  const uint per = 32 / a.bits, mask = (1u << a.bits) - 1;
-  const uint word = W[row * (a.width / per) + p.x / per];
-  const float q = float((word >> ((p.x % per) * a.bits)) & mask);
-  const size_t g = row * (a.width / a.group) + p.x / a.group;
-  R[(size_t)p.y * a.width + p.x] = float(bfloat(float(S[g]) * q + float(B[g])));
-}
+TF_AFFINE_EMBED(mm_embed, mm_args)
 
 // Gemma's rms norm of fp32 values: bf16(x * rsqrt(mean(x^2) + eps) * (1 + w)), one rounding.
 inline void mm_norm_row(const device float* x, const device bfloat* w, uint width, float eps, device bfloat* out,
@@ -528,41 +517,8 @@ struct mm_vec_args { uint rows, pos, heads, groups, topk; float scale; uint sel,
   *(device bfloat4*)(O + (row * a.heads + head) * 128 + 4 * lane) = bfloat4(acc);
 }
 
-inline bool mm_better(float a, uint ia, float b, uint ib) {
-  if (isnan(a)) return !isnan(b) || ia < ib;
-  if (isnan(b)) return false;
-  return a > b || (a == b && ia < ib);
-}
-
-// The greedy draw: a bf16 logits row's argmax, ties to the lower id, into ids[0].
-[[kernel]] void mm_argmax(const device bfloat* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
-    constant uint& vocab [[buffer(2)]], uint t [[thread_position_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float vals[32];
-  threadgroup uint idxs[32];
-  float best = -INFINITY;
-  uint at = 0xffffffffu;
-  for (uint i = t; i < vocab; i += 1024) {
-    const float v = float(logits[i]);
-    if (mm_better(v, i, best, at)) { best = v; at = i; }
-  }
-  for (ushort d = 16; d > 0; d >>= 1) {
-    const float ov = simd_shuffle_xor(best, d);
-    const uint oi = simd_shuffle_xor(at, d);
-    if (mm_better(ov, oi, best, at)) { best = ov; at = oi; }
-  }
-  if (lane == 0) { vals[sg] = best; idxs[sg] = at; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg != 0) return;
-  best = vals[lane];
-  at = idxs[lane];
-  for (ushort d = 16; d > 0; d >>= 1) {
-    const float ov = simd_shuffle_xor(best, d);
-    const uint oi = simd_shuffle_xor(at, d);
-    if (mm_better(ov, oi, best, at)) { best = ov; at = oi; }
-  }
-  if (lane == 0) ids[0] = at;
-}
+// The greedy draw: a bf16 logits row's argmax into ids[0] (core/bf16_argmax.metal).
+TF_BF16_ARGMAX(mm_argmax)
 
 
 // bf16 rows into fp32 ones (n values): an image's rows over their placeholders' embeddings, the tower's pre-norm out.

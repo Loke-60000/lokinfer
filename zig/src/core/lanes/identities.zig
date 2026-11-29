@@ -39,9 +39,9 @@ pub fn list(spec: ?[]const u8, legacy_path: ?[]const u8, legacy_id: ?[]const u8,
 
 /// The process's list (TENSORFOLD_IDENTITIES, else the legacy TENSORFOLD_ABLATE and TENSORFOLD_ABLATE_MODEL pair).
 pub fn fromEnv(out: *[max]Identity) Error![]Identity {
-    return list(env("TENSORFOLD_IDENTITIES"), env("TENSORFOLD_ABLATE"), env("TENSORFOLD_ABLATE_MODEL"), out);
+    return list(span(std.c.getenv("TENSORFOLD_IDENTITIES")), span(std.c.getenv("TENSORFOLD_ABLATE")), span(std.c.getenv("TENSORFOLD_ABLATE_MODEL")), out);
 }
 
-fn env(name: [:0]const u8) ?[]const u8 {
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+fn span(value: ?[*:0]const u8) ?[]const u8 {
+    return if (value) |v| std.mem.span(v) else null;
 }
