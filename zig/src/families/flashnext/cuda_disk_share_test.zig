@@ -175,3 +175,35 @@ test "TF_KV_SHARE disk image: a state off its pages, or a range past its image, 
     const end = 32 + snap.bytesKv(256, .full, .bf16, null);
     try t.expectError(error.BadKeptRange, disk.copyPaged(&d, stream, paged, whole, &.{.{ .off = end - 32, .len = 64 }}, &host, true));
 }
+
+/// An engine as the disk image's whole check sees it: its attention format, and a head loaded or not.
+const Loaded = struct {
+    const Engine = struct { kv: Kv };
+    pub const Cuda = struct { engine: *const Engine, head: ?*const u8 };
+};
+
+test "TENSORFOLD_PREEMPT_TURN: a parked snapshot of an engine with the MTP head is whole (one without the head's label was refused: NotWhole)" {
+    const a = t.allocator;
+    defer {
+        Record.copies.deinit(a);
+        Record.copies = .empty;
+    }
+    var d = Record.driver();
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    var f: Fixture = .{ .conv = undefined, .states = undefined, .kv = undefined, .format = .fp8 };
+    var seq = f.seqAt(&d, 200);
+    const engine: Loaded.Engine = .{ .kv = .fp8 };
+    const head: u8 = 0;
+    const c: Loaded.Cuda = .{ .engine = &engine, .head = &head };
+    const V = disk.View(Loaded);
+    _, const head_kv = V.formats(&c);
+    try t.expect(head_kv != null);
+    const unlabelled = try snap.saveAs(a, &d, stream, &seq, null, true); // how a park took it: the tier refused it
+    defer snap.drop(a, stream, unlabelled);
+    try t.expect(!V.wholeSnap(&c, unlabelled));
+    const parked = try snap.saveParked(a, &d, stream, &seq, head_kv);
+    defer snap.drop(a, stream, parked);
+    try t.expect(V.wholeSnap(&c, parked));
+    try t.expectEqual(@as(usize, 200), parked.at);
+    try t.expectEqual(unlabelled.buf.len, parked.buf.len); // the same states and tail: a paged state holds no rows
+}

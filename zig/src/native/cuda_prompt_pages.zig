@@ -230,6 +230,15 @@ pub const Adapter = struct {
             drop(x.store.tree.family.ptr, p.saved);
             return error.RowsSync;
         }
+        // a state the tier would refuse to write (NotWhole) is refused here, while the stream still holds its lane: it
+        // keeps running instead of parking into a record that never comes
+        if (r.img.whole) |whole| {
+            var state: hooks.PagedState = .{ .saved = p.saved, .pages = @constCast(p.pages) };
+            if (!whole(r.family.ptr, &state)) {
+                drop(x.store.tree.family.ptr, p.saved);
+                return error.NotWhole;
+            }
+        }
         const b = Held.make(x, p.tokens, p.at, p.saved, p.pages) orelse {
             drop(x.store.tree.family.ptr, p.saved);
             return error.OutOfMemory;
@@ -394,7 +403,7 @@ const Paged = struct {
     restored: ?*State = null,
 
     const row = 4;
-    const State = struct { at: u32, own: [16]u8 };
+    const State = struct { at: u32, own: [16]u8, whole: bool = true };
 
     fn of(p: *anyopaque) *Paged {
         return @ptrCast(@alignCast(p));
@@ -423,7 +432,13 @@ const Paged = struct {
     pub const snap_lookahead: u32 = 0;
 
     pub const share_disk = struct {
-        const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter };
+        const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter, .whole = whole };
+
+        /// As a family's whole check: a state labelled other than the engine's kept ones is refused.
+        fn whole(_: *anyopaque, saved: pc.Saved) bool {
+            const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
+            return @as(*State, @ptrCast(@alignCast(w.saved))).whole;
+        }
         pub const vtable: pc.Snapshots.VTable = .{ .bytes = snap_bytes, .save = snap_save, .restore = snap_restore, .drop = drop, .rows = &image };
 
         fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
@@ -593,6 +608,15 @@ test "TENSORFOLD_PREEMPT_TURN: a park record holds the stream's pages until copi
     };
     const before = f.mem;
     const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
+    // a state the tier would refuse to write is refused at once, while the stream still holds its lane: it keeps
+    // running (before, the park took it and the record failed later, so the request failed on its return)
+    try rows.behind.open(r);
+    const unwhole = try Paged.snap_save(&f, null, 300);
+    @as(*Paged.State, @ptrCast(@alignCast(unwhole))).whole = false;
+    try testing.expectError(error.NotWhole, p.vtable.park.?(p.ctx, .{ .serial = 8, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = unwhole, .pages = lease.ids.items }));
+    try testing.expectEqual(@as(?rows.park.Phase, null), rows.park.phase(r, 8));
+    try testing.expectEqual(@as(u32, 1), f.pool.holders(lease.ids.items[0])); // nothing held for it
+    rows.behind.close(r);
     // without the writer thread a park is refused, its snapshot dropped, nothing held
     try testing.expectError(error.RowsSync, p.vtable.park.?(p.ctx, .{ .serial = 9, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = try Paged.snap_save(&f, null, 300), .pages = lease.ids.items }));
     try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1

@@ -194,6 +194,21 @@ pub fn saveAs(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.S
     return snap;
 }
 
+/// TENSORFOLD_PREEMPT_TURN: a decoding stream's paged snapshot (its states and tail; every attention row, the head's
+/// among them, stays on its pages), labelled with the head's format `head_kv` as the engine's kept states are, so the
+/// disk tier takes it as whole. The head's chain may hold drafts: they are not part of it.
+pub fn saveParked(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, head_kv: ?Kv) !*Snap {
+    const snap = try prepare(gpa, driver, seq.fed, seq.history, seq.heads, seq.kv, head_kv, true);
+    errdefer {
+        cuda.completion.drain(driver, stream, "a failed parked snapshot did not drain");
+        snap.buf.free();
+        gpa.destroy(snap);
+    }
+    try move(stream, seq, null, snap.buf.ptr, snap.rows(), .save); // no rows in a paged state: the head's parts are empty
+    try stream.synchronize();
+    return snap;
+}
+
 /// A kept state for position `at` that a pass running past it fills (Hooks.marks); `finish` adds the attention rows.
 pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, heads: Heads, kv: Kv, head_kv: ?Kv, paged: bool) !*Snap {
     const snap = try gpa.create(Snap);

@@ -241,3 +241,33 @@ test "park records: read ahead by serial while the stream waits, then read back 
     try testing.expectEqual(@as(u64, 1), ahead.snapshot().counts.used);
     park.drop(r, 4);
 }
+
+test "park records: a burst of 20 parks, far past the staging permit, all written whole; each return waits for its own" {
+    var buf: [128]u8 = undefined;
+    const dir = root(&buf, "burst");
+    defer rmTree(dir);
+    var f: Fake = .{ .gpa = gpa };
+    const r = try rows.Rows.open(gpa, f.snapshots(), .{ .sync_writes = true, .root = dir, .identity = 9, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .spill = .evicted, .staging_bytes = 64 << 10 });
+    defer r.deinit();
+    try behind.open(r);
+    var p: [1400]u32 = undefined;
+    fill(&p);
+    var handed: [20]*Handed = undefined;
+    for (&handed, 0..) |*h, i| {
+        h.* = try Handed.make(&f, &p, @intCast(300 + 50 * i)); // every one parked in the same turn, lanes all busy
+        try park.hand(r, i + 1, h.*.handoff());
+    }
+    defer for (handed) |h| gpa.destroy(h);
+    // the last one returns as soon as a lane frees: it waits, its record not written yet, and nothing fails
+    try testing.expectError(error.Pending, park.read(r, 20));
+    for (handed, 1..) |h, serial| {
+        try testing.expectEqual(park.Phase.ready, settle(r, serial));
+        const back = try park.read(r, serial);
+        defer f.snapshots().vtable.drop(&f, back);
+        try expectImage(&f, back, h.entry.at);
+        park.drop(r, serial);
+    }
+    for (handed) |h| try testing.expectEqual(@as(usize, 1), h.released);
+    try testing.expectEqual(@as(usize, 0), r.parks.count());
+    try testing.expectEqual(@as(usize, 0), files(r.dir, ".st"));
+}

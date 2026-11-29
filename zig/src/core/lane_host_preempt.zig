@@ -27,6 +27,7 @@ pub const Swap = struct {
     parked: bool = false,
     since: ?i96 = null, // parked: when it parked (its place among waiters); running: when its turn began (null: first token)
     from: usize = 0, // tokens emitted when its turn began
+    waited: bool = false, // parked: its return waited for its record (logged once)
 };
 
 /// After a refused park, the time requests queue as before; the next park tries the disk again.
@@ -207,6 +208,10 @@ fn unpark(h: *LaneHost, job: *Job) bool {
     }
     b.vtable.unpark.?(b.ptr, &job.stream) catch |e| switch (e) {
         error.LaneMemory, error.Pending => {
+            if (e == error.Pending and !job.swap.waited) {
+                job.swap.waited = true;
+                std.log.info("turns: request {d} waits for its park record to be written and read before it comes back", .{job.seq});
+            }
             h.lock();
             ledger.release(h, job);
             h.unlock();

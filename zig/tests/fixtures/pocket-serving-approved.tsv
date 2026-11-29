@@ -67,6 +67,6 @@ zig/src/families/flashnext/cuda_images_test.zig	5950a108a01dbd26cedb64aa3765b766
 zig/src/families/flashnext/cuda_lanes_admission_test.zig	82e0aa33bcf517cff884d6bc55fadf0a0460c406c1d333f29b3a68152fe04434	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
 zig/src/families/flashnext/cuda_media.zig	3bce7d7bc95b14bb4b6a1457cbfecc35a1f684537b8b8264e2fcc320bbef3c02	0	Lokinfer fork: patch 0003,patch 0009
 zig/src/families/flashnext/cuda_mtp_draft.zig	405d475ed3dfa7f4c6ea7e121cfc924782b52e5dc31b4da9aceb2c51e449cb64	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011
-zig/src/families/flashnext/cuda_snap.zig	efea610cd1c22928be043eaa86b2bbcd14d89c91c03781cb67514a5c9f7695c2	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011,TF_KV_SHARE
+zig/src/families/flashnext/cuda_snap.zig	a6684db0b2376a4f4a7e9bf408a9c5fb6c7c34189af346f3aa79f4fae4528273	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011,TF_KV_SHARE,TENSORFOLD_PREEMPT_TURN parked snapshot
 zig/src/core/lane_host.zig	18cd46aa3f22c4b64782a7ce825be6f6e05649dea9f8c09cc5acb79dd557ac1b	0	Lokinfer fork: a decision's questions read their shared input once,decision scores run in steps beside decoding streams,TF_KV_SHARE,TENSORFOLD_PREEMPT_TURN turns
 zig/src/core/lane_host_run.zig	27ce8372f08ca4aa67a7ee0816ab585f39fa98b45ad9735a72c13c072f54121a	0	Lokinfer fork: TENSORFOLD_PREEMPT_TURN turns

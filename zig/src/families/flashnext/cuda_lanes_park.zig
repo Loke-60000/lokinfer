@@ -50,8 +50,10 @@ pub fn Park(comptime N: type) type {
                 try self.ops().flushLate(&l.seq, d); // pending DeltaNet rows into the states: the snapshot holds them
                 head_len = @min(d.len - d.drafted, at); // its chain's entries are drafts, which a park drops
             }
-            // the head's rows stay on the pages beside the model's; the snapshot takes the run's states alone
-            const saved = try snap.saveAs(self.gpa, self.engine.driver, self.stream, &l.seq, null, true);
+            // the head's rows stay on the pages beside the model's; the snapshot takes the run's states alone, labelled
+            // with the head's format as the disk tier's own states are (or the tier refuses it as not whole)
+            _, const head_kv = @import("cuda_disk.zig").View(N).formats(self);
+            const saved = try snap.saveParked(self.gpa, self.engine.driver, self.stream, &l.seq, head_kv);
             const serial = self.next_park;
             self.next_park += 1;
             const decoded = [_][2]u32{.{ @intCast(s.prompt_len), @intCast(at) }};
