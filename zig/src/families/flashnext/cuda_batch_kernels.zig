@@ -44,6 +44,7 @@ pub const Forms = struct {
     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
     mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
+    mx_exact: bool = false, // TF_FLASHNEXT_PROMPT_MX_EXACT: those projections on the exact-order tile, the exact kernels' bits
 
     pub fn resolve() Forms {
         return .{
@@ -55,6 +56,7 @@ pub const Forms = struct {
             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
             .readout_fused = @import("readout_fused.zig").on(),
             .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
+            .mx_exact = @import("cuda_prompt_knobs.zig").mxExact(),
         };
     }
 };
@@ -136,7 +138,7 @@ pub const Kernels = struct {
         errdefer k.native_lane.unload();
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
-        try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
+        try k.native_lane.loadPromptMx(k.forms.mx_min_n, k.forms.mx_exact); // prompt passes only (nativeMatmulFor)
         const sms = try currentSmCount(d);
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
@@ -169,10 +171,11 @@ pub const Kernels = struct {
         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
     }
 
-    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take the relaxed
-    /// 128 x 128 MXFP8 tile (one fp32 chain over K, no slices: `y` holds the whole sum).
+    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take a 128 x 128
+    /// MXFP8 tile that writes the whole sum to `y`: the relaxed one (one fp32 chain over K), or with forms.mx_exact the
+    /// exact-order one over 128 rows (the lane's bits).
     pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
-        if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
+        if (prompt and k.native_lane.takesPromptMx(w, m)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
         return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
     }
 

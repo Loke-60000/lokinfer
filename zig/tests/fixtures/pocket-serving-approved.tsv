@@ -60,8 +60,8 @@ zig/src/families/flashnext/cuda_ple_check.zig	e8b7cac1e0d3718f106482f6cff7375c00
 zig/src/families/flashnext/cuda_prompt_wt.zig	8380e31b7b84ed00eedbb1c49598987508ac84538590e532ba77b1db82ae8925	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
 zig/src/families/flashnext/cuda_rank_media.zig	e5c268c8cf257934bb49fe401ba6213ea8b108258bbfd4d06edb990d568c3c2b	0	1.1.2 increments 176 (#1034); approved 20 Oct 2026
 zig/src/families/flashnext/cuda_rank_wire.zig	d4de46419b4c9e927993087d9fa1445fff4cab4c82cd8e1fd7948d54c34f5e61	0	1.1.2 increments 175 (#1034), 179 (#1034); approved 20 Oct 2026
-zig/kernels/cuda/qmmf.cu	75bf5c43ece181b7b7b99d8988fc3b05811eddcd2b59ad51f8f76bc1cfab5480	0	Lokinfer fork: patch 0004
-zig/src/cuda/qmmf.zig	f2c7c879c35c4346390be9c19c0872acfcefb5e2c9ab358a7120ccaee87f45b3	0	Lokinfer fork: patch 0004
+zig/kernels/cuda/qmmf.cu	8e0259aab38836d0cdd02f1d460c50b8956c344619225f63b62cc4e455f7dcaf	0	Lokinfer fork: patch 0004, exact-order MXFP8 prompt tile
+zig/src/cuda/qmmf.zig	36762c243b97883fd6fd934db8bd146b6a206f4e5677987adc94a7906dfd923e	0	Lokinfer fork: patch 0004, exact-order MXFP8 prompt tile
 zig/src/families/flashnext/cuda_images.zig	55a4416ab5fa2c1f61953495715575c5b66bf22b199a7b03ef18d009f2054d26	0	Lokinfer fork: patch 0003,patch 0005,patch 0009
 zig/src/families/flashnext/cuda_images_test.zig	5950a108a01dbd26cedb64aa3765b766f47068879d3875a5f0a2deed1b64e2a6	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
 zig/src/families/flashnext/cuda_lanes_admission_test.zig	82e0aa33bcf517cff884d6bc55fadf0a0460c406c1d333f29b3a68152fe04434	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return

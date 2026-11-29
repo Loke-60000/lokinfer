@@ -43,11 +43,11 @@ pub fn run(gpu: check.Gpu) !void {
     defer r.deinit();
     var lane = try cuda.qmmf.Lane.load(gpu.d, @intCast(try gpu.ctx.capability() / 10));
     defer lane.unload();
-    try lane.loadPromptMx(1024);
+    try lane.loadPromptMx(1024, false);
     for (shapes) |sh| {
         const built = try build(&r, a, prng.random(), sh);
         const w = built.w;
-        try check.expect(lane.takesPromptMx(w), "{s}: the tile takes an MXFP8 weight of {d} columns", .{ sh.name, sh.n });
+        try check.expect(lane.takesPromptMx(w, full_rows), "{s}: the tile takes an MXFP8 weight of {d} columns", .{ sh.name, sh.n });
         const ldx = sh.k + 64; // rows apart, as a pass's views are
         const xs = r.bfs((full_rows + shift) * ldx, 1.0);
         const x = try r.dev(std.mem.sliceAsBytes(xs));

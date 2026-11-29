@@ -183,8 +183,12 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
     try changed.append(t.allocator, try flashKey(&x, &c));
     k.forms.readout_fused = true;
     k.forms.mx_min_n = 0; // TF_FLASHNEXT_PROMPT_MX128=0: the MXFP8 projections on the exact kernels
-    try changed.append(t.allocator, try flashKey(&x, &c));
+    const exact_kernels = try flashKey(&x, &c);
+    try changed.append(t.allocator, exact_kernels);
     k.forms.mx_min_n = 1024;
+    k.forms.mx_exact = true; // TF_FLASHNEXT_PROMPT_MX_EXACT=1: the exact-order tile, the exact kernels' bits and key
+    try t.expectEqual(exact_kernels, try flashKey(&x, &c));
+    k.forms.mx_exact = false;
     k.expert_tile = .{ .mod = undefined, .fns = undefined, .resident = .{ 64, 64 }, .selection = .up };
     const up = try flashKey(&x, &c);
     k.expert_tile.?.selection = .both; // the same grids: the selection alone moves the key
@@ -225,7 +229,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
     const env = @import("sys").env;
     const Engine = @typeInfo(@FieldType(flash.Cuda, "engine")).pointer.child;
     const Forms = @FieldType(@FieldType(Engine, "batch_k"), "forms");
-    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_PROMPT_MX128" };
+    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_PROMPT_MX128", "TF_FLASHNEXT_PROMPT_MX_EXACT" };
     for (names) |n| _ = env.unsetenv(n);
     defer for (names) |n| {
         _ = env.unsetenv(n);
@@ -243,6 +247,8 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
     try t.expect(Forms.resolve().readout_fused);
     _ = env.setenv("TF_FLASHNEXT_GDN_CHAIN_TPR", "1", 1);
     try t.expect(Forms.resolve().gdn_chain_tpr);
+    _ = env.setenv("TF_FLASHNEXT_PROMPT_MX_EXACT", "1", 1);
+    try t.expect(Forms.resolve().mx_exact);
 }
 
 test "disk identity: the fused read-out is on unless TF_FLASHNEXT_READOUT_FUSED is 0" {

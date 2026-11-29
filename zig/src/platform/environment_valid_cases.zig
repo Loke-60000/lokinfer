@@ -28,6 +28,8 @@ pub const valid = [_]Case{
     .{ .name = "TF_LFM3_METAL_WARM_TURNS", .raw = "1", .n = 1 },
     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .raw = "0", .n = 0 },
     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .raw = "1", .n = 1 },
+    .{ .name = "TF_FLASHNEXT_PROMPT_MX_EXACT", .raw = "0", .n = 0 },
+    .{ .name = "TF_FLASHNEXT_PROMPT_MX_EXACT", .raw = "1", .n = 1 },
     .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .raw = "0", .n = 0 },
     .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .raw = "1", .n = 1 },
     .{ .name = "TENSORFOLD_VIDEO_TOKENS", .raw = "0", .n = 0 },

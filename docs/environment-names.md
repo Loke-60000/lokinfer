@@ -568,6 +568,7 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_PROMPT_BF16` | release, tool, test | other |
 | `TF_FLASHNEXT_PROMPT_EXPERT_TILE` | release, tool, test | other |
 | `TF_FLASHNEXT_PROMPT_MX128` | release, tool, test | other |
+| `TF_FLASHNEXT_PROMPT_MX_EXACT` | release, tool, test | other |
 | `TF_FLASHNEXT_READOUT_FUSED` | release, tool, test | other |
 | `TF_FLASHNEXT_READOUT_ROWS` | release, tool, test | other |
 | `TF_FLASHNEXT_REPEAT` | release, tool, test | other |

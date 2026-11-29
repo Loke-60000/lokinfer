@@ -390,15 +390,22 @@ template __global__ void reduce_kernel<false>(const float* __restrict__, void* _
 // instructions over the whole of K. Rows are summed in the same order whatever the chunk holds (a row's bits do not
 // depend on M or on the tile it falls in), but they are not the exact kernels' bits; callers gate it (TF_FLASHNEXT_PROMPT_MX128).
 // Two stages and two blocks an SM: one block's output stores and pipeline fill overlap the other's K loop.
-template <int BM, int BN, int WM, int WN, int STAGES, bool F32>
+//
+// EXACT: the same tile in qmmf_body's MXFP8 order instead (TF_FLASHNEXT_PROMPT_MX_EXACT), so every output has the exact
+// kernels' bits. Each 32-input block of K is d = mma(a1, b1, mma0(a0, b0)) on the unscaled e4m3 codes, then
+// acc = fmaf(d, 2^e, acc); K slices of SK groups each start acc at zero and meet left to right, ((s0 + s1) + s2) ...,
+// as the fused, cluster and reduce forms all add them; the tensor scale multiplies the sum once. SPLIT holds the
+// slices' running sum, a second accumulator set, so that form takes 16 warps of 32 x 32 and one block an SM.
+template <int BM, int BN, int WM, int WN, int STAGES, bool F32, bool EXACT = false, bool SPLIT = false>
 __device__ __forceinline__ void prompt_mx_body(
         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
-        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {
+        float scale, void* __restrict__ out, int M, int N, int K, int SK, int npad, int ldx, int group) {
+    static_assert(EXACT || !SPLIT, "only the exact order keeps K slices");
     using T = Tile<MXFP8, BM, BN, WM, WN, STAGES>;
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / WN, wn = warp % WN;
-    const int KG = K / GS;
+    const int KG = K / GS, slice_groups = KG / SK;
     const int2 at = tile_of(blockIdx.x, M, N, BM, BN, group);
     const int m0 = at.x, n0 = at.y;
 
@@ -432,12 +439,26 @@ __device__ __forceinline__ void prompt_mx_body(
         for (int j = 0; j < T::NT; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+    float tot[SPLIT ? T::MT : 1][SPLIT ? T::NT : 1][4];
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
         if (s < KG) load(s, s);
         commit();
     }
     for (int g = 0; g < KG; ++g) {
+        if constexpr (SPLIT) {
+            if (g > 0 && g % slice_groups == 0) {
+#pragma unroll
+                for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+                    for (int j = 0; j < T::NT; ++j)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            tot[i][j][e] = g == slice_groups ? acc[i][j][e] : tot[i][j][e] + acc[i][j][e];
+                            acc[i][j][e] = 0.0f;
+                        }
+            }
+        }
         wait<STAGES - 2>();
         __syncthreads();
         if (g + STAGES - 1 < KG) load((g + STAGES - 1) % STAGES, g + STAGES - 1);
@@ -445,6 +466,42 @@ __device__ __forceinline__ void prompt_mx_body(
         const unsigned char* p = stage(g % STAGES);
         const unsigned char* pw = p + T::X;
         const uint8_t* ps = p + T::X + T::W;
+        if constexpr (EXACT) {
+            // per 32-input block: the warp's A fragments for its two k16 steps, then each n8 tile's codes and scales
+#pragma unroll 1
+            for (int blk = 0; blk < 2; ++blk) {
+                uint32_t a[T::MT][2][4];
+#pragma unroll
+                for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                        const int ch = (blk * 2 + h) * 2 + (lane >> 4);
+                        ldmatrix4(a[i][h], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
+                    }
+#pragma unroll
+                for (int j = 0; j < T::NT; ++j) {
+                    const int jj = wn * T::NT + j;
+                    const int col = wn * (BN / WN) + j * 8 + (lane & 3) * 2;
+                    const uint2 word = reinterpret_cast<const uint2*>(pw)[(jj * 32 + lane) * 2 + blk];
+                    // col's two block bytes, then col + 1's, in that column's 64-column tile
+                    const uint32_t v = *reinterpret_cast<const uint32_t*>(ps + (col >> 6) * 128 + (col & 63) * 2);
+                    const float s0 = e8m0f(static_cast<uint8_t>(v >> (8 * blk)));
+                    const float s1 = e8m0f(static_cast<uint8_t>(v >> (16 + 8 * blk)));
+                    const uint32_t b0 = fp8pair(word.x & 0xFFFFu), b1 = fp8pair(word.x >> 16);
+                    const uint32_t b2 = fp8pair(word.y & 0xFFFFu), b3 = fp8pair(word.y >> 16);
+#pragma unroll
+                    for (int i = 0; i < T::MT; ++i) {
+                        float d[4];
+                        mma0(d, a[i][0], b0, b1);
+                        mma(d, a[i][1], b2, b3);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) acc[i][j][e] = __fmaf_rn(d[e], (e & 1) ? s1 : s0, acc[i][j][e]);
+                    }
+                }
+            }
+            continue;
+        }
         uint4 wq[T::NT];
         uint32_t sv[T::NT][2];
 #pragma unroll
@@ -480,6 +537,16 @@ __device__ __forceinline__ void prompt_mx_body(
         }
     }
     wait<0>();
+    if constexpr (SPLIT) {
+        if (SK > 1) {
+#pragma unroll
+            for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+                for (int j = 0; j < T::NT; ++j)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[i][j][e] = tot[i][j][e] + acc[i][j][e];
+        }
+    }
 #pragma unroll
     for (int i = 0; i < T::MT; ++i)
 #pragma unroll
@@ -513,7 +580,7 @@ __device__ __forceinline__ void prompt_mx_body(
     extern "C" __global__ void __launch_bounds__(WM * WN * 32, MINB) ENTRY(                                            \
         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,     \
         float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {                      \
-        tf_qmmf::prompt_mx_body<BM, BN, WM, WN, ST, F32>(x, w, bs, scale, out, M, N, K, npad, ldx, group);            \
+        tf_qmmf::prompt_mx_body<BM, BN, WM, WN, ST, F32>(x, w, bs, scale, out, M, N, K, 1, npad, ldx, group);         \
     }
 
 // Names the Zig launcher loads (qmmf.zig Lane.prompt_mx): block rows x columns, warps, stages, bf16 or fp32 out, blocks an SM.
@@ -524,6 +591,22 @@ TF_PROMPT_MX(tf_qmmf_prompt_mx_f32, 128, 128, 2, 4, 2, true, 2)
 TF_PROMPT_MX(tf_qmmf_prompt_mx64_bf16, 64, 64, 1, 4, 4, false, 2)
 TF_PROMPT_MX(tf_qmmf_prompt_mx64_f32, 64, 64, 1, 4, 4, true, 2)
 #undef TF_PROMPT_MX
+
+#define TF_PROMPT_MXE(ENTRY, WM, ST, F32, SPLIT, MINB)                                                                 \
+    extern "C" __global__ void __launch_bounds__(WM * 4 * 32, MINB) ENTRY(                                             \
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,     \
+        float scale, void* __restrict__ out, int M, int N, int K, int SK, int npad, int ldx, int group) {              \
+        tf_qmmf::prompt_mx_body<128, 128, WM, 4, ST, F32, true, SPLIT>(x, w, bs, scale, out, M, N, K, SK, npad, ldx,  \
+                                                                       group);                                         \
+    }
+
+// The exact-order tile (qmmf.zig Lane.prompt_mxe): one K slice on eight warps, two stages, two blocks an SM; K slices on
+// sixteen warps, three stages, one block an SM. Both are 128 x 128 and take the weight's slices(w) as SK.
+TF_PROMPT_MXE(tf_qmmf_prompt_mxe_bf16, 2, 2, false, false, 2)
+TF_PROMPT_MXE(tf_qmmf_prompt_mxe_f32, 2, 2, true, false, 2)
+TF_PROMPT_MXE(tf_qmmf_prompt_mxe_split_bf16, 4, 3, false, true, 1)
+TF_PROMPT_MXE(tf_qmmf_prompt_mxe_split_f32, 4, 3, true, true, 1)
+#undef TF_PROMPT_MXE
 
 #if defined(TF_NATIVE_FP_DECODE)
 // tf-cuda-test native-fp: e2m1_pairs == fp4pair on all words, codes x e4m3 scales; out: misses, first, checks

@@ -156,6 +156,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const tfq3_run = b.addRunArtifact(runner_exe);
     tfq3_run.addArg("tfq3-contract");
     b.step("tfq3-contract", "TFQ3 serial rows equal every decode and prefill width").dependOn(&tfq3_run.step);
+    const mx_exact = b.addRunArtifact(runner_exe);
+    mx_exact.addArg("qmmf-prompt-mx-exact");
+    b.step("qmmf-prompt-mx-exact", "MXFP8 prompt tiles against the exact lane on the GPU: differing bits and median times").dependOn(&mx_exact.step);
     const tfq3_limits = b.addRunArtifact(runner_exe);
     tfq3_limits.addArgs(&.{ "kernel-contract", "tfq3" });
     b.step("tfq3-contract-limits", "TFQ3 launch resources against the compiled CUDA images").dependOn(&tfq3_limits.step);

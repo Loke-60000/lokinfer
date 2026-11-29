@@ -323,7 +323,10 @@ pub fn policyOf(c: anytype) [13]u64 {
     grids.update(std.mem.asBytes(&k.fp8.resident));
     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
-    grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
+    // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile; the exact-order one keeps the exact
+    // kernels' bits, so TF_FLASHNEXT_PROMPT_MX_EXACT=1 keys as 0 does
+    const mx_min_n: usize = if (f.mx_exact) 0 else f.mx_min_n;
+    grids.update(std.mem.asBytes(&mx_min_n));
     return .{
         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
         e.chunk,
