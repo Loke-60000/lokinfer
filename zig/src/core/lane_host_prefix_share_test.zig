@@ -81,7 +81,9 @@ const Family = struct {
     }
 
     fn slot(s: *const lanes.Stream) usize {
-        return (s.prompt()[system_len] - 300) >> 4;
+        const p = s.prompt();
+        if (p.len <= system_len) return 7; // a short chat's (shortRound): not counted
+        return (p[system_len] - 300) >> 4;
     }
 
     fn keep(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
@@ -234,5 +236,70 @@ test "TF_KV_SHARE prefix wait: requests on a system prompt another is filling wa
     // off (TENSORFOLD_PREFIX_WAIT_MS=0): every prompt filling side by side computes the system prompt itself
     try std.testing.expectEqualSlices(?u32, &.{ 0, 0, 0, 0, 0 }, off.cached[0..5]);
     try std.testing.expectEqual(@as(u64, 0), off.waits);
+    try std.testing.expect(off.idle);
+}
+
+const chat_len = 12; // a short chat: below one page
+const chat_history = 9; // its history; the generation prompt's 3 tokens after it
+
+/// Five identical short chats queued before the host starts, as a family without prefill_many fills them: one at a
+/// time. `below` is the store's below_page rule.
+fn shortRound(below: bool, out: *Run) !void {
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 1 };
+    defer target.deinit();
+    var pool: Pages = .{};
+    const copies: radix.Snapshots = .{ .ptr = &target, .vtable = &.{ .bytes = Family.bytes, .save = Family.save, .restore = Family.restore, .drop = Family.drop } };
+    // the rules native/cuda_prompt_pages.zig gives Flash Next
+    var store = try radix.Store.init(gpa, copies, pool.view(), .{ .page = page, .lookahead = 1, .min_gap = 256, .min_prompt = 0, .tail = true, .below_page = below });
+    errdefer store.deinit();
+    store.limit(.{ .pages = 512, .snaps = 8 });
+    var backend = target.stepped();
+    var family: Family = .{ .target = &target, .fake = backend.vtable, .store = &store, .pool = &pool };
+    defer family.lanes.deinit(gpa);
+    Family.it = &family;
+    var vtable = backend.vtable.*;
+    vtable.prefill_step = Family.step;
+    vtable.release = Family.release;
+    vtable.prefill_many = null; // as Flash Next's: no prompts in one pass
+    vtable.many_rows = 0;
+    backend.vtable = &vtable;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, backend, clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 8 });
+    host.shared = &store;
+    const e = host.engine();
+    var prompt: [chat_len]u32 = undefined;
+    for (&prompt, 0..) |*t, k| t.* = 700 + @as(u32, @intCast(k));
+    var reqs: [5]Request = undefined;
+    for (0..5) |i| {
+        reqs[i] = .{ .prompt = &prompt, .max_tokens = 6, .history_len = chat_history };
+        try e.submit(@intCast(i + 1), &reqs[i], .{ .ctx = &out.boxes[i], .event = Box.event });
+    }
+    try host.start();
+    for (0..5) |i| {
+        try std.testing.expectEqual(Reason.length, out.boxes[i].wait());
+        out.cached[i] = out.boxes[i].cached;
+    }
+    host.stop();
+    store.deinit();
+    out.idle = Pages.available(&pool) == pool.refs.len;
+}
+
+test "TF_KV_SHARE: identical short chats resume the first one's history state, as they did from the copy store" {
+    var on: Run = .{};
+    defer on.deinit();
+    try shortRound(true, &on);
+    var off: Run = .{};
+    defer off.deinit();
+    try shortRound(false, &off);
+    for (0..5) |i| try std.testing.expectEqualSlices(u32, off.boxes[i].tokens.items, on.boxes[i].tokens.items); // resumed == fresh
+    // the first prefills all 12 tokens and keeps its history at 9; the four after it prefill 3 each
+    try std.testing.expectEqualSlices(?u32, &.{ 0, chat_history, chat_history, chat_history, chat_history }, on.cached[0..5]);
+    try std.testing.expect(on.idle);
+    // without the rule the history's mark rounds down to page 0: every chat prefills in full, one after another
+    try std.testing.expectEqualSlices(?u32, &.{ 0, 0, 0, 0, 0 }, off.cached[0..5]);
     try std.testing.expect(off.idle);
 }

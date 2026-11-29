@@ -280,6 +280,11 @@ pub const Pool = struct {
             for (adopt) |id| p.pool.release(id);
             return error.UnknownStream;
         };
+        if (x.lease.ids.items.len > 0) { // a restore below the first page mapped them already, adopting none
+            for (adopt) |id| p.pool.release(id);
+            if (adopt.len > 0) return error.KeptStateMismatch;
+            return;
+        }
         const n = p.layout.pages(cap);
         if (adopt.len > n) {
             for (adopt) |id| p.pool.release(id);

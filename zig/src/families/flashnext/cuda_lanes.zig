@@ -60,6 +60,10 @@ pub fn Namespace(comptime Tri: type) type {
         }
         /// TF_KV_SHARE: a kept state's DeltaNet states take the plan's slot (the layout's snap_bytes), its rows pages.
         pub const share_kept_ppm: u32 = 0;
+        /// TF_KV_SHARE: a chat's history mark below the first page is kept too, its snapshot holding its rows: identical
+        /// short prompts resume there, as they did from the copy store, instead of each prefilling in full.
+        // ponytail: such a state is up to 255 rows (~7 MiB) past the plan's slot; count them in the plan if it gets tight
+        pub const share_below_page = true;
         pub fn fits(p: *anyopaque, rows: u32, max_tokens: u32) bool {
             return of(p).kv.fits(rows, max_tokens);
         }

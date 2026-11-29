@@ -18,15 +18,16 @@ pub fn Schedule(comptime Query: type) type {
             return w - w % r.grid;
         }
 
-        /// Whether a pass may cut and resume at `at`: a page edge on the request's chunk schedule.
+        /// Whether a pass may cut and resume at `at`: a page edge on the request's chunk schedule (or below the first
+        /// page with `below_page`).
         pub fn usable(r: Rules, q: Query, at: u32) bool {
-            return at > 0 and at % r.page == 0 and startAt(r, q, at) == at;
+            return at > 0 and (at % r.page == 0 or (r.below_page and at < r.page)) and startAt(r, q, at) == at;
         }
 
         /// The mark a wanted position `w` gives: its chunk start on a page edge, or none when that is no start.
         pub fn markAt(r: Rules, q: Query, w: u32) ?u32 {
             const start = startAt(r, q, w);
-            const m = start - start % r.page;
+            const m = if (r.below_page and start < r.page) start else start - start % r.page;
             return if (m > 0 and usable(r, q, m)) m else null;
         }
 

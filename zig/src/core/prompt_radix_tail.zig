@@ -51,6 +51,15 @@ pub fn make(t: *Tree, hooks: parts.PartHooks, owner: ?*anyopaque, first: u32, k:
     return .{ .r = r, .key = key, .images = images, .ns = k.ns, .ids = ids };
 }
 
+/// A tail below the first page (Rules.below_page) on the root: no page held, the entry's snapshot holds its `r` rows.
+pub fn rowsOnly(t: *Tree, k: Key, r: u32) !Tail {
+    std.debug.assert(r > 0 and r < t.page);
+    const key = try t.gpa.dupe(u32, k.tokens[0 .. r + t.ahead]);
+    errdefer t.gpa.free(key);
+    const images = try t.gpa.dupe(Identity, tree_mod.overlapping(k.images, 0, key.len));
+    return .{ .r = r, .key = key, .images = images, .ns = k.ns, .ids = &.{} };
+}
+
 /// The tail's pages back to the tree's holds, and its slices freed.
 pub fn free(t: *Tree, tl: Tail) void {
     for (tl.ids) |id| t.holds.drop(t.pages, id);

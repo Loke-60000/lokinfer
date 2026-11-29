@@ -24,6 +24,9 @@ pub const Rules = struct {
     page: u32 = 0,
     /// Keep the prompt's last page for a later turn whose history it did not name (unpaged: last chunk, none named).
     tail: bool = false,
+    /// A paged store also keeps a mark below its first page where it stands, a state with no pages whose snapshot holds
+    /// its rows (false: it rounds down to 0 and keeps nothing). Unplanned stores of legacy snapshots without tails only.
+    below_page: bool = false,
     /// Repeated raw prompts keep near their end; only families that allow any-row cuts opt in (0: off).
     repeat_min: u32 = 0,
     /// Image and keyed prompts also count as repeats, under the key lookups and saves use (false: raw prompts only).

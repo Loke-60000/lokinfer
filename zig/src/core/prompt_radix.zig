@@ -160,6 +160,8 @@ pub const Store = struct {
     /// `init` with the family's cache groups (C3, #2444) and its part hooks; `groups`' slices outlive the store.
     pub fn initGroups(gpa: Allocator, family: Snapshots, pages: Pages, rules: Rules, groups: Groups, hooks: ?PartHooks) !Store {
         if (rules.page == 0 or (rules.planned and (rules.grid == 0 or rules.grid % rules.page != 0))) return error.BadPromptRadixRules;
+        // a state below the first page is a snapshot's alone: no grid to cut on, no tail copy, a legacy snapshot
+        if (rules.below_page and (rules.planned or groups.tails or !groups.legacy)) return error.BadPromptRadixRules;
         // one key a page for all prefix groups
         for (groups.prefix_rows) |rows| if (rows != rules.page) return error.UnequalPrefixRows;
         if (groups.parts.len > 0 and hooks == null) return error.PartsNeedHooks;
@@ -189,9 +191,14 @@ pub const Store = struct {
         return at % s.rules.page != 0 and (!s.page_only or s.limits.snaps > 0);
     }
 
-    /// Ids a tail at `at` adds: one held copy a prefix group.
+    /// Ids a tail at `at` adds: one held copy a prefix group (none below the first page: the snapshot holds its rows).
     fn tailIds(s: *const Store, at: u32) usize {
-        return if (s.addsTail(at)) s.per() else 0;
+        return if (s.addsTail(at) and !s.below(at)) s.per() else 0;
+    }
+
+    /// Whether a cut at `at` is kept below the first page (Rules.below_page): a tail on the root with no pages.
+    fn below(s: *const Store, at: u32) bool {
+        return s.rules.below_page and at < s.rules.page;
     }
 
     /// Copy and copy_rows number the prefix groups after the parts.
@@ -250,7 +257,7 @@ pub const Store = struct {
         const k = keyOf(q, prompt.len);
         const limit_at = prompt.len - s.past();
         const end: ?Found = if (s.tree.deepest(k, limit_at / s.rules.page * s.rules.page, s.resumable(q))) |n| .{ .node = n } else null;
-        if (!s.tails) return end;
+        if (!s.tails and (!s.rules.below_page or end != null)) return end; // states below the first page: the root's tails
         const tail = s.tree.deepestTail(k, limit_at, s.resumable(q)) orelse return end;
         return if (end == null or tail.at() > end.?.at()) tail else end;
     }
@@ -344,8 +351,8 @@ pub const Store = struct {
         try s.tree.take(f.node, adopt);
         out.from = f.at();
         const e = f.entry();
-        if (e.parts.len == 0 and e.tail == null) return;
         const extra = if (e.tail) |tl| tl.ids.len else 0;
+        if (e.parts.len == 0 and extra == 0) return;
         const handed = s.decl.handOut(&s.tree, a, f.at(), e.parts, extra) catch |err| {
             for (adopt.items[had..]) |id| s.tree.pages.vtable.release(s.tree.pages.ptr, id); // this begin's
             adopt.shrinkRetainingCapacity(had);
@@ -568,7 +575,7 @@ pub const Store = struct {
         const np = at / s.rules.page; // whole logical pages below `at`
         const r = at % s.rules.page; // rows past them: a tail's (usable refuses them without tails)
         const whole = np * s.per();
-        if (!s.on() or !sched.keyed(q) or !sched.usable(s.cuts(), q, at) or at + s.rules.lookahead > prompt.len or mine.len != whole + @intFromBool(r > 0) * s.per() or path.len != whole) return .{ .held = false, .shared = 0 };
+        if (!s.on() or !sched.keyed(q) or !sched.usable(s.cuts(), q, at) or at + s.rules.lookahead > prompt.len or mine.len != whole + @intFromBool(r > 0 and !s.below(at)) * s.per() or path.len != whole) return .{ .held = false, .shared = 0 };
         if (at + s.rules.lookahead > (q.prefilled orelse q.prompt_len)) { // only prefilled rows: decoded ones need decode spans
             note("kept nothing at {d} tokens: past the {d} rows this pass prefills", .{ at, q.prefilled orelse q.prompt_len });
             return .{ .held = false, .shared = 0 };
@@ -611,7 +618,7 @@ pub const Store = struct {
         defer node.pins -= 1;
         if (tailed) node.tails.ensureUnusedCapacity(t.gpa, 1) catch |err| return s.fail(at, err, whole);
         // the path stays whatever follows; the entry is published only whole
-        const tl: ?Tail = if (tailed) tail_mod.make(t, s.decl.hooks.?, owner, s.prefixGroup(), full, node.end, r, mine[whole..]) catch |err| return s.fail(at, err, whole) else null;
+        const tl: ?Tail = if (!tailed) null else if (s.below(at)) tail_mod.rowsOnly(t, full, r) catch |err| return s.fail(at, err, whole) else tail_mod.make(t, s.decl.hooks.?, owner, s.prefixGroup(), full, node.end, r, mine[whole..]) catch |err| return s.fail(at, err, whole);
         const made = s.decl.make(t, owner, at, retained) catch |err| {
             if (tl) |x| tail_mod.free(t, x);
             return s.fail(at, err, whole);

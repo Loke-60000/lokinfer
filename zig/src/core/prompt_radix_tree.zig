@@ -529,8 +529,11 @@ pub const Tree = struct {
     }
 
     fn weakestLeaf(t: *const Tree, n: *Node, best: *?*Node) void {
-        // the root is a leaf only for its tails
-        if ((n.parent != null or n.tails.items.len > 0) and n.kids.items.len == 0 and n.pins == 0 and t.idle(n) and (best.* == null or lessValuable(n, best.*.?))) best.* = n;
+        // the root is a leaf only for its tails' pages (a state below the first page holds none: evicting it frees none)
+        const leaf = n.parent != null or for (n.tails.items) |e| {
+            if (e.tail.?.ids.len > 0) break true;
+        } else false;
+        if (leaf and n.kids.items.len == 0 and n.pins == 0 and t.idle(n) and (best.* == null or lessValuable(n, best.*.?))) best.* = n;
         for (n.kids.items) |k| t.weakestLeaf(k, best);
     }
 

@@ -48,6 +48,7 @@ pub const Adapter = struct {
         }
         rules.min_gap = 256;
         rules.tail = true;
+        if (comptime @hasDecl(F, "share_below_page")) rules.below_page = F.share_below_page;
         const copies: radix.Snapshots = .{ .ptr = target, .vtable = &snaps.Snaps(F, null).vtable };
         x.* = .{ .gpa = gpa, .pool = pool, .store = try radix.Store.init(gpa, copies, radix.pagesOf(kv.Pool, pool, pool.page_bytes), rules), .detach = Detach(F).call, .target = target };
         errdefer x.store.deinit();

@@ -492,6 +492,65 @@ test "planned: a keep off the grid is refused, one on it kept" {
     try std.testing.expectEqual(@as(usize, 1), s.tree.snaps);
 }
 
+test "below_page: a chat shorter than a page keeps its history's state with no pages, and the same prompt resumes it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = std.testing.allocator };
+    var s = try newStore(&f, .{ .page = 4, .min_gap = 8, .min_prompt = 0, .lookahead = 1, .tail = true, .below_page = true });
+    defer s.deinit();
+    s.limit(.{ .pages = 40, .snaps = 1 });
+    var mine: std.ArrayList(u32) = .empty;
+    const short = seq(6, 0);
+    var plan = try pass(&f, &s, a, &short, 3, &.{}, &mine);
+    try std.testing.expectEqualSlices(u32, &.{3}, plan.marks); // the history's 3, not its page edge 0
+    f.leave(mine.items);
+    try std.testing.expectEqual(@as(usize, 1), s.tree.snaps);
+    try std.testing.expectEqual(@as(usize, 0), s.tree.heldPages());
+    // the same prompt again resumes at 3, adopting no page
+    plan = try pass(&f, &s, a, &short, 3, &.{}, &mine);
+    try std.testing.expectEqual(@as(u32, 3), plan.from);
+    try std.testing.expectEqual(@as(usize, 0), plan.marks.len);
+    try std.testing.expectEqual(@as(u64, 1), s.tree.counts.hits);
+    f.leave(mine.items);
+    var other = short; // another prompt from token 2 on: nothing to resume
+    other[2] = 999;
+    try std.testing.expect(s.find(.of(&other)) == null);
+    // the conversation goes on: its next turn resumes at 3 too, and its history on pages takes the one slot
+    plan = try pass(&f, &s, a, &seq(24, 0), 20, &.{}, &mine);
+    try std.testing.expectEqual(@as(u32, 3), plan.from);
+    try std.testing.expectEqualSlices(u32, &.{20}, plan.marks);
+    f.leave(mine.items);
+    try std.testing.expectEqual(@as(usize, 0), s.tree.root.tails.items.len);
+    try std.testing.expectEqual(@as(usize, 5), s.tree.heldPages());
+    try std.testing.expectEqual(s.tree.snaps, f.live);
+}
+
+test "below_page: off, a chat shorter than a page keeps nothing; a planned store refuses it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var f: Fake = .{ .gpa = std.testing.allocator };
+    var s = try newStore(&f, .{ .page = 4, .min_gap = 8, .min_prompt = 0, .lookahead = 1, .tail = true });
+    defer s.deinit();
+    s.limit(.{ .pages = 40, .snaps = 8 });
+    try std.testing.expectEqual(@as(usize, 0), (try s.marks(arena.allocator(), .of(&seq(6, 0)), 0, 3, &.{}, &.{})).len);
+    try std.testing.expectError(error.BadPromptRadixRules, newStore(&f, .{ .page = 4, .planned = true, .grid = 8, .below_page = true }));
+}
+
+test "below_page: reclaim spares the states below the first page, which free no page; closing the store drops them" {
+    var f: Fake = .{ .gpa = std.testing.allocator };
+    var s = try newStore(&f, .{ .page = 4, .min_gap = 8, .min_prompt = 0, .below_page = true });
+    s.limit(.{ .pages = 40, .snaps = 8 });
+    const prompt = seq(6, 0);
+    try std.testing.expect(s.keep(.of(&prompt), 3, null, &.{}, &.{}).held);
+    try std.testing.expect(s.keep(.of(&prompt), 3, null, &.{}, &.{}).held); // the same state again: no second copy
+    try std.testing.expectEqual(@as(usize, 1), f.live);
+    try std.testing.expect(!s.reclaim(1000)); // more than the pool has: nothing to evict for it
+    try std.testing.expectEqual(@as(usize, 1), f.live);
+    s.deinit();
+    try std.testing.expectEqual(@as(usize, 0), f.live);
+}
+
 /// Resume points at a multiple of `n`, as the tree's walks ask.
 const Step = struct {
     n: u32,
