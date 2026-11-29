@@ -609,7 +609,8 @@ pub const Pool = struct {
         p.enter();
         defer p.leave();
         p.unpromise(l);
-        for (l.ids.items) |id| if (id != retirement.none) p.unlease(id);
+        var ids = std.mem.reverseIterator(l.ids.items); // last first, each on top of the free stack: in order, O(n^2)
+        while (ids.next()) |id| if (id != retirement.none) p.unlease(id);
         l.ids.deinit(p.gpa);
         l.* = .{};
     }
