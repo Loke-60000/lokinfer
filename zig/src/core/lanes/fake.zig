@@ -8,6 +8,7 @@ const keyBits = @import("sampling.zig").keyBits;
 const accept = @import("accept.zig");
 const Row = @import("logprob.zig").Row;
 const grammar = @import("grammar.zig");
+const park_disk = @import("fake_park.zig");
 
 pub const vocab = 97;
 
@@ -94,7 +95,7 @@ pub const Fake = struct {
     head_accepts: ?usize = null, // head drafts a round right before one wrong (null: one in five wrong)
     keep_calls: usize = 0, // backend keep calls, including fully accepted lone windows when opted in
     full_keeps: usize = 0, // of those, windows kept whole (every row accepted): main never makes these
-    records: std.AutoHashMapUnmanaged(*Stream, Record) = .empty, // `parking`'s fake disk: a record a stream that parked
+    records: std.AutoHashMapUnmanaged(*Stream, park_disk.Record) = .empty, // `parking`'s fake disk: a record a stream that parked
     park_rows: u64 = 0, // rows parks wrote, every stream together (each row once)
     park_states: u64 = 0, // a record's own part written, once a park
     unpark_rows: u64 = 0, // rows unparks read back
@@ -116,7 +117,7 @@ pub const Fake = struct {
         x.ring.deinit(x.gpa);
     }
 
-    fn freeLane(gpa: Allocator, l: *Lane) void {
+    pub fn freeLane(gpa: Allocator, l: *Lane) void {
         l.history.deinit(gpa);
         l.held.deinit(gpa);
         l.rows.deinit(gpa);
@@ -128,7 +129,7 @@ pub const Fake = struct {
 
     /// The target whose streams may park on its fake disk and come back (TENSORFOLD_PREEMPT_TURN).
     pub fn parking(x: *Fake) be.Backend {
-        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park, .unpark = unpark, .park_busy = parkBusy, .park_problem = parkProblem }, .chunk_invariant = true };
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park_disk.park, .unpark = park_disk.unpark, .park_busy = park_disk.parkBusy, .park_problem = park_disk.parkProblem }, .chunk_invariant = true };
     }
 
     /// The same target taking several prompts in one pass (`prefill_many`).
@@ -346,7 +347,7 @@ pub const Fake = struct {
     }
 
     /// The stream's lane, its caches reserved first when it has none yet.
-    fn newLane(x: *Fake, s: *Stream) !std.AutoHashMapUnmanaged(*Stream, Lane).GetOrPutResult {
+    pub fn newLane(x: *Fake, s: *Stream) !std.AutoHashMapUnmanaged(*Stream, Lane).GetOrPutResult {
         const r = x.reserve orelse return x.lanes.getOrPut(x.gpa, s);
         if (x.lanes.contains(s)) return x.lanes.getOrPut(x.gpa, s);
         try r.take(r.ctx, s);
@@ -569,63 +570,6 @@ pub const Fake = struct {
         if (x.release_hook) |hook| hook(x.release_hook_ctx.?, s);
     }
 };
-
-/// A stream's record on the fake disk: its rows, each written once, and whether it is parked now.
-const Record = struct { rows: std.ArrayList(u32) = .empty, parked: bool = false };
-
-/// The lane's rows past its record's go to disk (rows below never change), then the lane and its caches are freed.
-fn park(ptr: *anyopaque, s: *Stream) anyerror!void {
-    const x: *Fake = @ptrCast(@alignCast(ptr));
-    if (x.fail_parks > 0) {
-        x.fail_parks -= 1;
-        return error.DiskFull;
-    }
-    const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
-    if (l.history.items.len != s.cache_len) return error.PositionMismatch; // detached: every row but the pending token's
-    const got = try x.records.getOrPut(x.gpa, s);
-    if (!got.found_existing) got.value_ptr.* = .{};
-    const r = got.value_ptr;
-    const old = r.rows.items.len;
-    if (old > l.history.items.len or !std.mem.eql(u32, r.rows.items, l.history.items[0..old])) return error.RowsChanged;
-    try r.rows.appendSlice(x.gpa, l.history.items[old..]);
-    x.park_rows += l.history.items.len - old;
-    x.park_states += 1;
-    x.busy_left = x.busy_parks;
-    r.parked = true;
-    var kv = x.lanes.fetchRemove(s).?;
-    Fake.freeLane(x.gpa, &kv.value);
-    if (x.reserve) |res| res.give(res.ctx, s);
-}
-
-fn parkProblem(ptr: *anyopaque) ?[]const u8 {
-    const x: *Fake = @ptrCast(@alignCast(ptr));
-    return x.park_problem;
-}
-
-fn parkBusy(ptr: *anyopaque) bool {
-    const x: *Fake = @ptrCast(@alignCast(ptr));
-    if (x.busy_left == 0) return false;
-    x.busy_left -= 1;
-    x.busy_asked += 1;
-    return true;
-}
-
-/// A new lane whose rows are read back from the record alone (the parked lane's memory is gone).
-fn unpark(ptr: *anyopaque, s: *Stream) anyerror!void {
-    const x: *Fake = @ptrCast(@alignCast(ptr));
-    if (x.pending_unparks > 0) {
-        x.pending_unparks -= 1;
-        return error.Pending;
-    }
-    const r = x.records.getPtr(s) orelse return error.UnknownStream;
-    if (!r.parked) return error.UnknownStream;
-    if (x.memory_lanes) |n| if (x.lanes.count() >= n) return error.LaneMemory;
-    const got = try x.newLane(s);
-    got.value_ptr.* = .{};
-    try got.value_ptr.history.appendSlice(x.gpa, r.rows.items);
-    x.unpark_rows += r.rows.items.len;
-    r.parked = false;
-}
 
 /// Round times from a fixed cost model, so tests decide depth the same way every run.
 pub const FixedClock = struct {

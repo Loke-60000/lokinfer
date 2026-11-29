@@ -793,3 +793,20 @@ Only unsplit prompt calls select K32; fused slices retain the parent K64 tile.
 Each new control launches K32 for its output type at small and production row counts.
 `qmmf-prompt-bench` times the 64-row lane, prompt16, the parent K64 tile and K32 on each Flash Next BF16 shape.
 Measured nvcc 13.0 resources cover both K32 entries on sm_120 and sm_121; later compiler receipts remain pending.
+
+### MXFP8 prompt tiles
+
+The exact MXFP8 kernels add each 32-input group's MMA sum to the accumulator with one `fmaf` per element.
+The relaxed 128x128 prompt tile (`TF_FLASHNEXT_PROMPT_MX128`) instead forms each e4m3 code times its UE8M0 scale exactly
+in bf16, since the scale is a power of two, so a warp issues only MMA instructions over the whole of K.
+It sums each row in the same order whatever the chunk holds, so a row's bits depend neither on M nor on the tile it falls
+in, but they are not the exact kernels' bits, which is why the setting gates it.
+It runs two stages and two blocks an SM, so one block's output stores and pipeline fill overlap the other's K loop.
+
+The exact-order form of the same tile (`TF_FLASHNEXT_PROMPT_MX_EXACT`) follows `qmmf_body`'s MXFP8 order and keeps the
+exact kernels' bits in every output.
+Each 32-input block of K is `d = mma(a1, b1, mma0(a0, b0))` on the unscaled e4m3 codes, then `acc = fmaf(d, 2^e, acc)`.
+K slices of SK groups each start from zero and meet left to right, `((s0 + s1) + s2) ...`, the way the fused, cluster
+and reduce forms add them, and the tensor scale multiplies the sum once.
+The sliced form holds the slices' running sum in a second set of accumulators, so it takes 16 warps of 32x32 and one
+block an SM with three stages; the unsliced form takes eight warps, two stages and two blocks an SM.
