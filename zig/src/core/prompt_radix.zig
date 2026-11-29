@@ -120,6 +120,14 @@ pub const Recalled = struct { saved: Saved, at: u32, bytes: u64, pages: []u32 };
 /// A paged store's `keep`: whether the mark holds a state, and how many leading ids the stream swaps for the store's.
 pub const Kept = struct { held: bool, shared: usize };
 
+/// A pass `begin` planned for `owner` (a lane): whether its conversation came back.
+const Pass = struct { owner: ?*anyopaque = null, used: bool = false, returning: bool = false };
+
+/// TENSORFOLD_ROWS_RETURNING=1, as the profile registry resolves it (exactly 1; unset, empty and 0 are off).
+pub fn returningEnv() bool {
+    return std.mem.eql(u8, @import("profile").get(.TENSORFOLD_ROWS_RETURNING) orelse "", "1");
+}
+
 pub const Store = struct {
     tree: Tree,
     rules: Rules,
@@ -138,6 +146,10 @@ pub const Store = struct {
     recall: ?Recall = null,
     /// The disk tier those reads come from, which the host's read-ahead reads for queued requests too (null: none).
     disk: ?*pc.rows.Rows = null,
+    /// The passes `begin` planned, by owner, and whether each continues a conversation that came back (`keep` marks
+    /// the states it keeps so).
+    passes: [32]Pass = @splat(.{}),
+    next_pass: usize = 0,
 
     const SHARED_KEYS = 64;
 
@@ -305,6 +317,7 @@ pub const Store = struct {
         const found = s.fromDisk(q, s.find(q));
         if (found == null) s.tree.counts.misses += 1;
         const resume_at: u32 = if (found) |f| f.at() else 0;
+        s.notePass(owner, found != null or s.tree.gone.matches(prompt));
         const planned = try s.marks(a, q, resume_at, history_len, shared, if (found) |f| f.entry().last else &.{});
         const marks_ = try s.fitting(a, planned);
         errdefer a.free(marks_);
@@ -576,6 +589,7 @@ pub const Store = struct {
             if (if (edge) |n| same(n, r, full) else null) |e| {
                 e.used = t.clock; // the same state again: no copy
                 e.shared = e.shared or flagged;
+                e.returning = e.returning or s.returning(owner);
                 t.touch(edge.?);
                 return .{ .held = true, .shared = whole };
             }
@@ -615,7 +629,7 @@ pub const Store = struct {
             return s.fail(at, error.OutOfMemory, whole);
         };
         const bytes = if (s.legacy) family.vtable.bytes(family.ptr, at) else 0;
-        const e: Entry = .{ .saved = saved, .parts = made, .bytes = bytes, .born = @intCast(prompt.len), .used = t.clock, .last = last, .shared = flagged, .tail = tl };
+        const e: Entry = .{ .saved = saved, .parts = made, .bytes = bytes, .born = @intCast(prompt.len), .used = t.clock, .last = last, .shared = flagged, .tail = tl, .returning = s.returning(owner) };
         if (tailed) node.tails.appendAssumeCapacity(e) else node.entry = e;
         t.snaps += 1;
         t.counts.kept += 1;
@@ -627,6 +641,22 @@ pub const Store = struct {
         if (r == 0) return if (edge.entry) |*e| e else null;
         for (edge.tails.items) |*e| if (e.tail.?.r == r and e.tail.?.matches(edge.end, full)) return e;
         return null;
+    }
+
+    fn notePass(s: *Store, owner: ?*anyopaque, came_back: bool) void {
+        const slot = for (&s.passes) |*p| {
+            if (p.owner == owner and p.used) break p;
+        } else blk: {
+            const p = &s.passes[s.next_pass];
+            s.next_pass = (s.next_pass + 1) % s.passes.len;
+            break :blk p;
+        };
+        slot.* = .{ .owner = owner, .used = true, .returning = came_back };
+    }
+
+    fn returning(s: *const Store, owner: ?*anyopaque) bool {
+        for (s.passes) |p| if (p.used and p.owner == owner) return p.returning;
+        return false;
     }
 
     fn fail(s: *Store, at: u32, err: anyerror, shared: usize) Kept {

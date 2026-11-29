@@ -63,6 +63,34 @@ pub const Entry = struct {
     branched: bool = false,
     /// Its rows past its node's end (C4); null at the node's end.
     tail: ?Tail = null,
+    /// Its conversation came back: the pass that kept it resumed a state, or began like one evicted unwritten.
+    returning: bool = false,
+};
+
+/// States evicted without a disk write, each as its length and a hash of its first tokens: a later prompt that starts
+/// like one is that conversation coming back.
+pub const Gone = struct {
+    const slots = 64;
+    const head = 4096; // tokens hashed: a long prompt's start tells its conversation
+    at: [slots]u32 = @splat(0),
+    hash: [slots]u64 = @splat(0),
+    next: usize = 0,
+
+    fn key(tokens: []const u32) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens[0..@min(tokens.len, head)]));
+    }
+
+    pub fn add(g: *Gone, tokens: []const u32) void {
+        g.at[g.next] = @intCast(tokens.len);
+        g.hash[g.next] = key(tokens);
+        g.next = (g.next + 1) % slots;
+    }
+
+    /// Whether `prompt` begins like a state evicted unwritten.
+    pub fn matches(g: *const Gone, prompt: []const u32) bool {
+        for (g.at, g.hash) |at, h| if (at > 0 and at <= prompt.len and key(prompt[0..at]) == h) return true;
+        return false;
+    }
 };
 
 /// A state the tree holds: a node's entry at its end, or one of its tails.
@@ -135,6 +163,12 @@ pub const Tree = struct {
     snaps: usize = 0,
     counts: Counts = .{},
     spill: ?Spill = null,
+    /// TENSORFOLD_ROWS_RETURNING=1: an evicted state is written only when its conversation came back, it was resumed,
+    /// or it is a shared cut; one-off prompts stay off the disk (and a planned stop's writes skip them too).
+    returning_only: bool = false,
+    gone: Gone = .{},
+    /// States evicted or stopped without a write under `returning_only`.
+    unwritten: u64 = 0,
 
     pub fn init(gpa: Allocator, family: Snapshots, pages: Pages, page: usize, ahead: usize, per: usize) !Tree {
         const root = try gpa.create(Node);
@@ -460,6 +494,11 @@ pub const Tree = struct {
             @memcpy(tokens[p.end..][0 .. x.pages.len * t.page], x.tokens[0 .. x.pages.len * t.page]);
         };
         @memcpy(tokens[n.end..], n.tokens[n.pages.len * t.page ..][0..t.ahead]);
+        if (t.returning_only and !(e.returning or e.hit or e.shared)) {
+            t.gone.add(tokens[0..n.end]);
+            t.unwritten += 1;
+            return;
+        }
         s.call(s.ctx, tokens, n.end, saved, pages);
     }
 
