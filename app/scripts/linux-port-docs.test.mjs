@@ -22,7 +22,7 @@ const accountsNamed = (text) => {
 }
 
 // The install/release URLs identify the project owner; shell paths and other GitHub links do not.
-const readme = readFileSync(path.join(root, 'README.md'), 'utf8')
+const readme = readFileSync(path.join(root, 'README-upstream.md'), 'utf8') // TensorFold's README; README.md is the fork's
 const releaseOwners = readme.matchAll(/https:\/\/github\.com\/([A-Za-z0-9-]+)\/TensorFold\/releases(?:\/|[?#\s)"`]|$)/gi)
 const repositoryAccounts = new Set([...releaseOwners].map((match) => match[1].toLowerCase()))
 assert.equal(repositoryAccounts.size, 1, 'the README must name one canonical release repository')
@@ -103,7 +103,7 @@ test('document paths must exist at their exact location and working directory', 
 test('the project account comes from the release repository, not shell path tokens', () => {
   assert.equal(repositoryAccounts.size, 1)
   for (const token of ['bin', 'pwd', 'v']) assert.equal(repositoryAccounts.has(token), false)
-  const readme = readFileSync(path.join(app, '..', 'README.md'), 'utf8')
+  const readme = readFileSync(path.join(app, '..', 'README-upstream.md'), 'utf8')
   const owner = /https:\/\/github\.com\/([A-Za-z0-9-]+)\/TensorFold\/releases\//.exec(readme)?.[1]
   assert.ok(owner)
   assert.equal(repositoryAccounts.has(owner.toLowerCase()), true)
