@@ -257,8 +257,8 @@ pub const Adapter = struct {
     fn unpark(ctx: *anyopaque, serial: u64) anyerror!hooks.PagedState {
         const x = of(ctx);
         const r = x.disk orelse return error.NoDiskTier;
-        if (rows.park.phase(r, serial) == .ready and !rows.park.reading(r, serial) and rows.park.readAhead(r, serial)) return error.Pending;
-        if (rows.park.reading(r, serial)) return error.Pending;
+        if (rows.park.reading(r, serial)) return error.Pending; // its read ahead is still going
+        if (rows.park.phase(r, serial) == .ready and rows.park.readAhead(r, serial)) return error.Pending; // asked now
         const saved = rows.park.read(r, serial) catch |err| return if (err == error.NoCachePages) error.LaneMemory else err;
         const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
         defer x.pool.gpa.destroy(w);
@@ -644,6 +644,65 @@ test "TENSORFOLD_PREEMPT_TURN: a park record holds the stream's pages until copi
     Paged.snap_drop(&f, back.saved);
     p.vtable.drop_park.?(p.ctx, 1);
     try testing.expectEqual(@as(?rows.park.Phase, null), rows.park.phase(r, 1));
+    x.close();
+    try testing.expect(f.pool.idle() and f.pool.available() == 8);
+}
+
+test "TENSORFOLD_PREEMPT_TURN: parked streams come back on an idle engine once their records are written and read ahead (they waited forever once the read was in)" {
+    const a = testing.allocator;
+    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
+    defer f.pool.deinit();
+    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    const p = f.prompts.?;
+    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
+    const r = x.disk.?;
+    try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1
+    _ = try rows.prefetch.make(r, testing.io, .{}); // the serving host's reads ahead
+    var tokens: [301]u32 = undefined;
+    for (&tokens, 0..) |*tk, i| tk.* = @intCast(3000 + i);
+    // three streams park, each its own page; then nothing decodes, as on a host whose every stream is parked
+    var owns: [3][16]u8 = undefined;
+    for (0..3) |k| {
+        var lease: kv.Lease = .{};
+        try f.pool.promise(&lease, 1);
+        try f.pool.cover(&lease, 1, null);
+        @memset(&f.mem[lease.ids.items[0]], @intCast(0x40 + k));
+        const saved = try Paged.snap_save(&f, null, @intCast(30 + k));
+        owns[k] = @as(*Paged.State, @ptrCast(@alignCast(saved))).own;
+        try p.vtable.park.?(p.ctx, .{ .serial = k + 1, .tokens = tokens[0 .. 31 + k], .spans = &.{}, .at = @intCast(30 + k), .saved = saved, .pages = lease.ids.items });
+        f.pool.finish(&lease);
+    }
+    // the idle engine's turn, over and over: the writer pumped, then each parked stream asked to come back
+    var back: [3]?hooks.PagedState = @splat(null);
+    var turns: usize = 0;
+    while (turns < 20_000) : (turns += 1) {
+        _ = rows.behind.pump(r);
+        var all = true;
+        for (&back, 1..) |*b, serial| if (b.* == null) {
+            b.* = p.vtable.unpark.?(p.ctx, serial) catch |err| switch (err) {
+                error.Pending => null,
+                else => return err,
+            };
+            all = all and b.* != null;
+        };
+        if (all) break;
+        rows.write.io.nap();
+    }
+    try testing.expect(turns < 20_000); // every one came back
+    for (back, 0..) |b, k| {
+        const st = b.?;
+        try testing.expectEqualSlices(u8, &owns[k], &@as(*Paged.State, @ptrCast(@alignCast(st.saved))).own);
+        try testing.expectEqual(@as(u8, @intCast(0x40 + k)), f.mem[st.pages[0]][0]);
+        for (st.pages) |id| f.pool.release(id);
+        f.pool.gpa.free(st.pages);
+        Paged.snap_drop(&f, st.saved);
+        p.vtable.drop_park.?(p.ctx, k + 1);
+    }
+    try testing.expectEqual(@as(usize, 0), r.fetch.?.snapshot().held_reads); // each read ahead let go once read back
     x.close();
     try testing.expect(f.pool.idle() and f.pool.available() == 8);
 }

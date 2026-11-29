@@ -15,7 +15,8 @@ const Name = chain.Name;
 /// A record's write: under way, published (its state readable), or given up.
 pub const Phase = enum { writing, ready, failed };
 
-pub const Record = struct { phase: Phase = .writing, state: ?rows_store.State = null, failure: ?anyerror = null };
+/// A record: its write, its state once published, why it failed, and whether its read ahead was asked for.
+pub const Record = struct { phase: Phase = .writing, state: ?rows_store.State = null, failure: ?anyerror = null, ahead: bool = false };
 
 /// TENSORFOLD_PREEMPT_DAILY_GIB in bytes; unset is 1 TiB a day, 0 refuses every park.
 pub fn dailyFromEnv() u64 {
@@ -83,10 +84,14 @@ pub fn failed(r: *Rows, serial: u64, err: anyerror) void {
 }
 
 /// Record `serial`'s files read ahead on the I/O thread while its stream waits; false when nothing reads ahead.
+/// Asked once a written record: a later ask is false, so a return whose read finished reads it instead of waiting on
+/// a read that is already in (the prefetcher names a read it holds whether or not it is still going).
 pub fn readAhead(r: *Rows, serial: u64) bool {
     const f = r.fetch orelse return false;
     const rec = r.parks.getPtr(serial) orelse return false;
     const s = if (rec.state) |*x| x else return false;
+    if (rec.ahead) return false;
+    rec.ahead = true;
     return f.startOf(r, s) != null;
 }
 
@@ -102,7 +107,12 @@ pub fn read(r: *Rows, serial: u64) !pc.Saved {
     return switch (rec.phase) {
         .writing => error.Pending,
         .failed => rec.failure orelse error.ParkFailed,
-        .ready => @import("rows_read.zig").readState(r, &rec.state.?),
+        .ready => {
+            const saved = try @import("rows_read.zig").readState(r, &rec.state.?);
+            if (r.fetch) |f| f.forget(rec.state.?.name); // its host copy goes now: the prefetcher's reads are few
+            rec.ahead = false; // read again, a later return asks again
+            return saved;
+        },
     };
 }
 

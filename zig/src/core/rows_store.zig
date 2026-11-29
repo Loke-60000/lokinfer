@@ -11,6 +11,7 @@ pub const read = @import("rows_read.zig");
 pub const seal = @import("rows_seal.zig");
 pub const behind = @import("rows_behind.zig");
 pub const park = @import("rows_park.zig");
+pub const prefetch = @import("rows_prefetch.zig");
 const dirs = @import("lanes").learned_dirs;
 const Admission = @import("lanes").learned_disk.Admission;
 const Allocator = std.mem.Allocator;

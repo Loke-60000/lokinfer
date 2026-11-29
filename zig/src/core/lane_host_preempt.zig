@@ -28,7 +28,12 @@ pub const Swap = struct {
     since: ?i96 = null, // parked: when it parked (its place among waiters); running: when its turn began (null: first token)
     from: usize = 0, // tokens emitted when its turn began
     waited: bool = false, // parked: its return waited for its record (logged once)
+    waited_ns: i96 = 0, // when its return first waited, and when the watchdog last said so
+    warned_ns: i96 = 0,
 };
+
+/// A return that waits this long for its record says so again, each time this long passes.
+const watchdog_ns: i96 = 10 * std.time.ns_per_s;
 
 /// After a refused park, the time requests queue as before; the next park tries the disk again.
 // ponytail: a fixed back-off; read the backend's free space and budget instead if refusals come in bursts
@@ -208,9 +213,15 @@ fn unpark(h: *LaneHost, job: *Job) bool {
     }
     b.vtable.unpark.?(b.ptr, &job.stream) catch |e| switch (e) {
         error.LaneMemory, error.Pending => {
-            if (e == error.Pending and !job.swap.waited) {
-                job.swap.waited = true;
-                std.log.info("turns: request {d} waits for its park record to be written and read before it comes back", .{job.seq});
+            if (e == error.Pending) {
+                const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+                if (!job.swap.waited) {
+                    job.swap = .{ .parked = true, .since = job.swap.since, .from = job.swap.from, .waited = true, .waited_ns = now, .warned_ns = now };
+                    std.log.info("turns: request {d} waits for its park record to be written and read before it comes back", .{job.seq});
+                } else if (now - job.swap.warned_ns >= watchdog_ns) {
+                    job.swap.warned_ns = now;
+                    std.log.warn("turns: request {d} has waited {d} s for its park record, with a lane free for it", .{ job.seq, @divTrunc(now - job.swap.waited_ns, std.time.ns_per_s) });
+                }
             }
             h.lock();
             ledger.release(h, job);
