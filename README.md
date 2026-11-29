@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/lokinfer-banner.jpg" alt="Lokinfer" width="100%">
+</p>
+
 # Lokinfer
 
 Lokinfer is a fork of [TensorFold](https://github.com/ashhart/TensorFold) v1.3.7 (`b3366549`) that adds a few features
@@ -44,3 +48,5 @@ TensorFold is under the Apache License 2.0 ([LICENSE](LICENSE)). MiaAI-Lab's pat
 - **French and German draft lists** for `TF_FLASHNEXT_DRAFT_VOCAB`: from MiaAI-Lab's
   `lang-draft-vocabs` branch, which took them from the language draft vocabularies by Javier
   ([jvr0x](https://github.com/jvr0x)).
+- **Banner:** by Loke-60000. The Earth is rendered from NASA's Apollo 17 "Blue Marble" photograph (public domain), and
+  the wordmark is set in Norse by Joël Carrouché (free font licence).
