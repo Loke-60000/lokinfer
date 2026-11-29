@@ -223,7 +223,7 @@ stops the start with the variable, the supplied text and the accepted forms.
 | Variable | Accepted explicit value |
 | --- | --- |
 | `TF_FLASHNEXT_PROMPT_BF16` | Exactly `0` or `1`; default on |
-| `TF_FLASHNEXT_PROMPT_MX_EXACT` | Exactly `0` or `1`; default off. `1` runs the wide MXFP8 projections of a prompt pass (as wide as `TF_FLASHNEXT_PROMPT_MX128` sets, default 1,024 columns) on a 128 by 128 tile that adds in the same order as the exact kernels, so every output keeps their bits. Calls of 128 rows or fewer stay on the exact kernels. Off, those projections take the faster tile that rounds differently |
+| `TF_FLASHNEXT_PROMPT_MX_EXACT` | Exactly `0` or `1`; default off. `1` runs the wide MXFP8 projections of a prompt pass (as wide as `TF_FLASHNEXT_PROMPT_MX128` sets, default 1,024 columns) on a 128 by 128 tile that adds in the same order as the exact kernels, so every output keeps their bits. Calls of 128 rows or fewer, and weights the exact kernels split along their inputs, stay on the exact kernels, where that tile is slower. Off, those projections take the faster tile that rounds differently |
 | `TF_FLASHNEXT_WINDOW_GRAPH` | Exactly `0` or `1`; default on |
 | `TF_FLASHNEXT_WINDOW_GRAPH_PARITY` | Exactly `0` or `1`; default off. For one stream, `1` keeps CUDA graphs for both sequence-state/draft-spare pointer orientations, avoiding recapture after whole-window accepts |
 | `TF_FLASHNEXT_LANE_PARTS` | Exactly `0` or `1`; default on |

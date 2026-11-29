@@ -328,9 +328,11 @@ pub const Lane = struct {
     }
 
     /// Whether a prompt pass's call of `m` rows takes an MXFP8 prompt tile: loaded, an MXFP8 weight `prompt_mx_min` wide or
-    /// more and, for the exact-order tile, over prompt_mx_small_rows rows (shorter calls stay on the exact lane, same bits).
+    /// more and, for the exact-order tile, over prompt_mx_small_rows rows and a weight of one K slice. Shorter calls and
+    /// sliced weights stay on the exact lane, same bits: on a GB10 the sliced form (16 warps, one block per SM) ran 4 to 35%
+    /// behind the lane, while one slice ran 14 to 16% ahead of it (qmmf-prompt-mx-exact, 1,024 and 3,072 rows).
     pub fn takesPromptMx(l: Lane, w: Weight, m: usize) bool {
-        if (l.prompt_mx_exact and m <= prompt_mx_small_rows) return false;
+        if (l.prompt_mx_exact and (m <= prompt_mx_small_rows or slices(w) > 1)) return false;
         return l.prompt_mx != null and l.prompt_mx_min != 0 and w.mode == .mxfp8 and w.n >= l.prompt_mx_min;
     }
 
