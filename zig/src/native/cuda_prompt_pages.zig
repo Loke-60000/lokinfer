@@ -53,7 +53,7 @@ pub const Adapter = struct {
         x.* = .{ .gpa = gpa, .pool = pool, .store = try radix.Store.init(gpa, copies, radix.pagesOf(kv.Pool, pool, pool.page_bytes), rules), .detach = Detach(F).call, .target = target };
         errdefer x.store.deinit();
         x.store.limit(.{ .pages = pool.total(), .snaps = snap_limit });
-        try pool.joinReclaim(.{ .ctx = x, .call = reclaim }); // a promise or a hold evicts the tree's idle pages first
+        try pool.joinReclaim(.{ .ctx = x, .call = reclaim, .frees = frees }); // a promise or a hold evicts the tree's idle pages first
         F.share_attach(target, .{ .ctx = x, .vtable = &vtable });
         return x;
     }
@@ -134,6 +134,10 @@ pub const Adapter = struct {
 
     fn reclaim(ctx: *anyopaque, want: usize) bool {
         return of(ctx).store.reclaim(want);
+    }
+
+    fn frees(ctx: *anyopaque, id: u32) bool {
+        return of(ctx).store.frees(id);
     }
 
     fn begin(ctx: *anyopaque, q: hooks.Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) anyerror!hooks.Plan {

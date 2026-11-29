@@ -499,9 +499,16 @@ pub const Pool = struct {
         return p.runAt(k, false);
     }
 
-    /// Whether `k` consecutive pages could be had now, the store's idle pages counted free: `claimRun` evicts for them.
+    /// Whether `k` consecutive pages could be had now, the pages a store can evict counted free: `claimRun` evicts for
+    /// them. A page a store holds outside what it evicts (a disk read's, say) is not, or the claim would then fail.
     pub fn runFits(p: *const Pool, k: usize) bool {
         return p.runAt(k, true) != null;
+    }
+
+    /// Whether a store in the reclaim chain frees page `id`, which no lease maps, by evicting.
+    fn evictable(p: *const Pool, id: usize) bool {
+        for (p.reclaims.hooks()) |r| if (if (r.frees) |f| f(r.ctx, @intCast(id)) else true) return true;
+        return false;
     }
 
     fn runAt(p: *const Pool, k: usize, idle_free: bool) ?u32 {
@@ -510,7 +517,7 @@ pub const Pool = struct {
         while (end >= k) {
             const start = end - k;
             const busy = for (p.refs[start..end], p.leased[start..end], start..) |r, l, i| {
-                if ((r != 0 and !(idle_free and r == 1 and l == 0)) or retirement.held(p, i)) break i;
+                if ((r != 0 and !(idle_free and r == 1 and l == 0 and p.evictable(i))) or retirement.held(p, i)) break i;
             } else null;
             if (busy) |i| end = i else return @intCast(start);
         }

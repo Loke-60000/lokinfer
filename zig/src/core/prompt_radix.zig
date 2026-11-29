@@ -683,6 +683,11 @@ pub const Store = struct {
         return true;
     }
 
+    /// Whether evicting can free page `id`: one the tree holds (not a disk read's, which holds it until the tree takes it).
+    pub fn frees(s: *const Store, id: u32) bool {
+        return s.tree.holds.contains(id);
+    }
+
     /// One log line after a prompt pass: where it resumed, how many states it kept, and what the tree holds.
     pub fn report(s: *const Store, prompt: usize, from: u32, kept: u64) void {
         if (@import("builtin").is_test) return;

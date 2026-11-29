@@ -87,7 +87,7 @@ pub const Prefix = struct {
         x.* = .{ .gpa = gpa, .e = e, .pages = p, .gpu = deviceSnapshots(), .store = try radix.Store.init(gpa, .{ .ptr = x, .vtable = &family }, pool_pages, rules) };
         errdefer x.store.deinit();
         x.store.limit(.{ .pages = p.pool.total(), .snaps = snaps });
-        try p.pool.joinReclaim(.{ .ctx = x, .call = reclaim }); // a promise evicts its idle pages before it fails
+        try p.pool.joinReclaim(.{ .ctx = x, .call = reclaim, .frees = frees }); // a promise evicts its idle pages before it fails
         return x;
     }
 
@@ -100,6 +100,11 @@ pub const Prefix = struct {
     fn reclaim(ctx: *anyopaque, want: usize) bool {
         const x: *Prefix = @ptrCast(@alignCast(ctx));
         return x.store.reclaim(want);
+    }
+
+    fn frees(ctx: *anyopaque, id: u32) bool {
+        const x: *Prefix = @ptrCast(@alignCast(ctx));
+        return x.store.frees(id);
     }
 
     /// Before a pass: the deepest kept boundary (pages in `adopt`, state in `owner.pending`) and the marks to keep.
