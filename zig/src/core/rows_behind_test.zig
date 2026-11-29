@@ -71,8 +71,9 @@ test "rows behind: a handed state returns at once, is written between pumps, and
         try testing.expectEqual(@as(usize, 0), r.states.items.len); // nothing written by the eviction itself
         try testing.expectEqual(@as(usize, 0), h.released);
         try testing.expect(r.behind.?.busy());
-        _ = behind.pump(r); // one turn copies out as many pieces as the writer holds, no more
-        try testing.expect(f.gathered <= behind.depth);
+        _ = behind.pump(r); // one turn copies the whole small state out: its memory goes back before it is written
+        try testing.expectEqual(@as(usize, 1), h.released);
+        try testing.expect(!r.behind.?.holds());
         try testing.expect(behind.settle(r, &p)); // a lookup of the same conversation waits for it
         try testing.expect(!behind.settle(r, &p)); // and then has nothing to wait for
         try testing.expectEqual(@as(usize, 1), h.released);

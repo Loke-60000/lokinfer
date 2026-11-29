@@ -185,15 +185,17 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
     };
     @import("lane_host_ledger.zig").release(h, job); // it promises again when it is next taken
     const others = h.admitted.items.len;
-    // with nothing else running no memory comes back: it would wait forever (a memory retry never waits on memory)
-    const waits = (always or others > 0) and blk: {
+    // with nothing else running no memory comes back (it would wait forever), unless a state written behind still
+    // holds pages: they come back once it is copied out
+    const writing = @import("lane_host_rows.zig").writing(h);
+    const waits = (always or others > 0 or writing) and blk: {
         h.queued.insert(h.gpa, 0, job) catch break :blk false;
         break :blk true;
     };
     load.ended(job); // before the teardown: this attempt's time leaves with it
     if (waits) {
         h.load.requeued += 1;
-        if (!always) h.memory_lanes = others; // under the lock: a publish reads it
+        if (!always and others > 0) h.memory_lanes = others; // under the lock: a publish reads it
     } else if (others == 0) h.load.failures[@backingInt(load.Failure.lane_memory_alone)] += 1;
     h.unlock();
     if (!waits) {

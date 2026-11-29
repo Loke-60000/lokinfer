@@ -102,7 +102,7 @@ pub const Adapter = struct {
         const x = of(ctx);
         const r = x.disk orelse return false;
         if (leaving and r.behind != null) if (Held.make(x, tokens, at, saved, pages)) |b| {
-            rows.behind.hand(r, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release } });
+            rows.behind.hand(r, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release }, .pages = b.state.pages });
             return true;
         };
         var state: hooks.PagedState = .{ .saved = saved, .pages = @constCast(pages) };
@@ -148,13 +148,6 @@ pub const Adapter = struct {
         }
     };
 
-    /// The tree evicts for `want` free pages, unless a state written behind still holds pages: those come back once it
-    /// is copied out, and evicting meanwhile would hand the writer every state the tree holds.
-    fn evicts(x: *Adapter, want: usize) bool {
-        if (x.disk) |r| if (r.behind) |b| if (b.holds()) return false;
-        return x.store.reclaim(want);
-    }
-
     /// The disk state the store chooses for `prompt` past `have` (diskChoice), read into pages made free first (so
     /// holding them evicts nothing mid-read), from the host's read-ahead when it read it; null: none, or it failed.
     fn recall(ctx: *anyopaque, prompt: []const u32, have: u32) ?radix.Recalled {
@@ -165,7 +158,8 @@ pub const Adapter = struct {
         const best = x.store.diskChoice(.of(prompt), have) orelse return null;
         const name = r.states.items[best].name;
         const at = r.states.items[best].at;
-        if (!x.evicts(at / x.store.rules.page)) return null;
+        rows.behind.copyOut(r); // pages a state written behind still holds come back first, so the read has room
+        if (!x.store.reclaim(at / x.store.rules.page)) return null;
         const i = r.find(name) orelse return null; // the room it made spilled past the disk's cap and took it
         if (!@import("builtin").is_test) std.log.info("prompt cache: reading {d} tokens back from disk", .{at}); // a stall shows here
         const saved = rows.read.read(r, i) catch |err| {
@@ -188,14 +182,11 @@ pub const Adapter = struct {
     }
 
     fn reclaim(ctx: *anyopaque, want: usize) bool {
-        return of(ctx).evicts(want);
+        return of(ctx).store.reclaim(want);
     }
 
-    /// As `evicts`: while a state written behind holds pages, no page counts as one eviction frees.
     fn frees(ctx: *anyopaque, out: []bool) void {
-        const x = of(ctx);
-        if (x.disk) |r| if (r.behind) |b| if (b.holds()) return;
-        x.store.frees(out);
+        of(ctx).store.frees(out);
     }
 
     fn begin(ctx: *anyopaque, q: hooks.Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) anyerror!hooks.Plan {

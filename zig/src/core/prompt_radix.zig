@@ -670,20 +670,38 @@ pub const Store = struct {
         return .{ .held = false, .shared = shared };
     }
 
-    /// Evicts until `want` pool pages are free and not promised; false when the tree cannot give that many.
+    /// Evicts until `want` pool pages are free and not promised; false when the tree cannot give that many now.
+    /// With evictions written behind (TENSORFOLD_ROWS_ASYNC) an evicted state's pages come back only once it is copied
+    /// out: they count as coming, so it evicts no more than the want needs, and nothing while a state still holds
+    /// pages. The caller then waits for them (it is refused LaneMemory, and the host requeues it).
     pub fn reclaim(s: *Store, want: usize) bool {
         const pages = s.tree.pages;
+        if (s.writing()) |b| if (b.holds()) return pages.vtable.available(pages.ptr) >= want;
         // parts and tails first: their path may be in use
-        if (s.partsFirst()) while (pages.vtable.available(pages.ptr) < want) {
+        if (s.partsFirst()) while (s.room() < want) {
             s.tree.evictAt(evict_mod.partVictim(&s.tree) orelse break);
         };
-        while (pages.vtable.available(pages.ptr) < want) if (!s.tree.evictLeaf()) return false;
-        return true;
+        while (s.room() < want) if (!s.tree.evictLeaf()) return false;
+        return pages.vtable.available(pages.ptr) >= want;
+    }
+
+    /// The disk tier's writer of evicted states, when it writes them behind.
+    fn writing(s: *const Store) ?*const pc.rows.behind.Behind {
+        const r = s.disk orelse return null;
+        return r.behind;
+    }
+
+    /// Pages free and not promised, and those a state written behind gives back once it is copied out.
+    fn room(s: *const Store) usize {
+        const pages = s.tree.pages;
+        const coming = if (s.writing()) |b| b.coming(pages) else 0;
+        return pages.vtable.available(pages.ptr) + coming;
     }
 
     /// Flags the pages `reclaim` can free (Reclaim.frees): the tree's, never a disk read's it holds until the tree takes
     /// it, nor one a pinned node or a running stream's path keeps.
     pub fn frees(s: *const Store, out: []bool) void {
+        if (s.writing()) |b| if (b.holds()) return; // `reclaim` evicts nothing now: no page counts
         s.tree.frees(out, s.partsFirst());
     }
 

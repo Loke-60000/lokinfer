@@ -1,7 +1,8 @@
 //! TENSORFOLD_ROWS_ASYNC=1: an evicted state written behind, so the streams decoding meanwhile never wait on the disk.
-//! Between rounds the engine copies its image out a block or a 16 MiB piece at a time (rows_write_sync's units, no
-//! whole-state copy), a writer thread writes the pieces, and the state's memory goes back once its last piece is out.
-//! A state is published, as every write is, only once its file is whole: a lookup never finds a half-written one.
+//! Between rounds the engine copies its image out a block or a 16 MiB piece at a time (rows_write_sync's units), at
+//! most `per_turn` bytes a turn and the store's staging permit ahead of a writer thread that packs, seals and writes
+//! them; the state's memory goes back once its last piece is copied out, however long the writing then takes. A state
+//! is published, as every write is, only once its file is whole: a lookup never finds a half-written one.
 const std = @import("std");
 const pc = @import("prompt_cache.zig");
 const image = @import("rows_image.zig");
@@ -14,8 +15,11 @@ const rows_store = @import("rows_store.zig");
 const Rows = rows_store.Rows;
 const Span = @import("cache_modes.zig").Span;
 
-/// Pieces copied out and not yet written, at most: the host memory the writer holds.
-pub const depth = 4;
+/// Pieces copied out and not yet written, at most (their bytes bounded by the staging permit too).
+pub const depth = 1024;
+
+/// Bytes the engine copies out in one turn at most, so a turn between rounds stays short.
+pub const per_turn: u64 = 64 << 20;
 
 /// TENSORFOLD_ROWS_ASYNC=1 (exactly 1; unset, empty and 0 are off; the environment check refuses anything else).
 pub fn fromEnv() bool {
@@ -24,7 +28,11 @@ pub fn fromEnv() bool {
 }
 
 /// A state handed over: the evicted entry (its tokens, position and snapshot) and what gives its memory back.
-pub const Handoff = struct { entry: *pc.Entry, release: Release };
+pub const Handoff = struct {
+    entry: *pc.Entry,
+    release: Release,
+    pages: []const u32 = &.{}, // the pool pages it holds until its release (a page store's), freed then if no one else holds them
+};
 
 /// Called once, on the engine thread, when nothing reads the state any more: its last piece copied out, or the write
 /// given up. The entry and everything it names belong to the callee from then on.
@@ -50,6 +58,8 @@ const Pipe = struct {
     done: std.atomic.Value(u32) = .init(0),
     reaped: u32 = 0, // the engine's alone
     stopped: std.atomic.Value(bool) = .init(false),
+    staged: u64 = 0, // the engine's alone: bytes copied out and not yet reaped
+    limit: u64, // bytes copied out ahead of the writer at most: the store's staging permit
     dir: [:0]u8,
     key: ?seal.Key,
     compress: bool,
@@ -59,13 +69,14 @@ const Pipe = struct {
     thread: std.Thread = undefined,
 
     fn room(p: *const Pipe) bool {
-        return p.pushed.load(.monotonic) - p.reaped < depth;
+        return p.pushed.load(.monotonic) - p.reaped < depth and p.staged < p.limit;
     }
 
     fn push(p: *Pipe, op: Op) void {
         const n = p.pushed.load(.monotonic);
         std.debug.assert(n - p.reaped < depth);
         p.ops[n % depth] = op;
+        p.staged += op.bytes.len;
         p.pushed.store(n + 1, .release);
     }
 
@@ -158,6 +169,22 @@ pub const Behind = struct {
     pub fn holds(b: *const Behind) bool {
         return b.waiting.items.len > 0 or (if (b.current) |c| !c.released else false);
     }
+
+    /// The pool pages the handed states hold that nobody else does: free once they are copied out.
+    pub fn coming(b: *const Behind, pages: pc.Pages) usize {
+        var n: usize = 0;
+        if (b.current) |c| if (!c.released) {
+            n += alone(c.handoff.pages, pages);
+        };
+        for (b.waiting.items) |h| n += alone(h.pages, pages);
+        return n;
+    }
+
+    fn alone(ids: []const u32, pages: pc.Pages) usize {
+        var n: usize = 0;
+        for (ids) |id| n += @intFromBool(pages.vtable.holders(pages.ptr, id) == 1);
+        return n;
+    }
 };
 
 /// The writer for `r`'s evictions, its thread started.
@@ -167,7 +194,7 @@ pub fn open(r: *Rows) !void {
     errdefer r.gpa.destroy(b);
     const p = try r.gpa.create(Pipe);
     errdefer r.gpa.destroy(p);
-    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .key = r.key, .compress = r.compress, .file_io = r.file_io };
+    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .limit = @max(r.staging_bytes, per_turn), .key = r.key, .compress = r.compress, .file_io = r.file_io };
     errdefer r.gpa.free(p.dir);
     p.thread = try std.Thread.spawn(.{}, Pipe.run, .{p});
     b.* = .{ .pipe = p };
@@ -190,7 +217,8 @@ pub fn hand(r: *Rows, h: Handoff) void {
 pub fn pump(r: *Rows) bool {
     const b = r.behind orelse return false;
     var did = reap(r, b);
-    while (b.pipe.room()) {
+    const before = b.pipe.staged;
+    while (b.pipe.room() and b.pipe.staged - before < per_turn) {
         const c = b.current orelse {
             if (b.waiting.items.len == 0) break;
             begin(r, b, b.waiting.orderedRemove(0));
@@ -221,6 +249,12 @@ pub fn settle(r: *Rows, prompt: []const u32) bool {
     while (b.ended <= target) if (!pump(r)) io.nap();
     pc.note("imprint: a lookup waited {d:.0} ms for the disk write of a state it reads back", .{@as(f64, @floatFromInt(io.nowNs() - t0)) / 1e6});
     return true;
+}
+
+/// Every handed state copied out, its memory back (a read back that needs room waits for it).
+pub fn copyOut(r: *Rows) void {
+    const b = r.behind orelse return;
+    while (b.holds()) if (!pump(r)) io.nap();
 }
 
 fn extends(prompt: []const u32, tokens: []const u32) bool {
@@ -387,6 +421,7 @@ fn reap(r: *Rows, b: *Behind) bool {
     while (b.pipe.finished()) |op| {
         did = true;
         const c = b.current.?;
+        b.pipe.staged -= op.bytes.len;
         if (op.bytes.len > 0) io.allocator.free(op.bytes);
         b.pipe.reaped += 1;
         c.out -= 1;

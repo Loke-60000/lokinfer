@@ -87,6 +87,12 @@ fn behind(h: *const LaneHost) ?*rows.Rows {
     return if (r.behind != null) r else null;
 }
 
+/// Whether a state written behind still holds pool pages: memory comes back without any request ending.
+pub fn writing(h: *const LaneHost) bool {
+    const r = behind(h) orelse return false;
+    return r.behind.?.holds();
+}
+
 /// The engine loop's idle turn (under the lock): when `ready`, the lock let go and one block written; true if so.
 /// A state written behind goes first, whatever waits: a request may wait for the pages it gives back.
 pub fn idle(h: *LaneHost) bool {
