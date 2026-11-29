@@ -8,8 +8,7 @@ pub fn mx128MinN() usize {
     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024;
 }
 
-/// TF_FLASHNEXT_PROMPT_MX_EXACT=1: those projections take the exact-order 128 x 128 tile instead, whose every output has the
-/// exact kernels' bits (default 0: the relaxed tile).
+/// TF_FLASHNEXT_PROMPT_MX_EXACT=1: those projections take the exact-order tile, keeping the exact kernels' bits.
 pub fn mxExact() bool {
     // the startup check refused every malformed value already, so a plain default stands here
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_MX_EXACT", false) catch false;

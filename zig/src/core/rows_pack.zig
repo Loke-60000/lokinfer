@@ -1,7 +1,4 @@
-//! TENSORFOLD_ROWS_COMPRESS=1: a disk file's payload as frames. A frame keeps a piece's even bytes as they are and
-//! Huffman codes its odd ones with the standard library's deflate: a little-endian bf16's odd byte is its sign and
-//! exponent, which take few values and code short, while its mantissa byte barely would. Lossless: a frame decodes to
-//! the very bytes it took.
+//! TENSORFOLD_ROWS_COMPRESS=1 frames: even bytes kept, odd bf16 sign-exponent bytes deflate Huffman coded; lossless.
 const std = @import("std");
 const flate = std.compress.flate;
 
@@ -27,8 +24,7 @@ pub const Packer = struct {
         a.free(p.out);
     }
 
-    /// `bytes` (at most `frame`) as one frame, in `p.out`: the even plane (and an odd length's last byte), then the odd
-    /// plane coded, when that is shorter; else the bytes raw.
+    /// `bytes` (at most `frame`) as a frame in `p.out`: even plane, tail byte, odd plane coded if shorter; else raw.
     pub fn pack(p: *Packer, bytes: []const u8) []const u8 {
         std.debug.assert(bytes.len <= frame);
         const half = bytes.len / 2;

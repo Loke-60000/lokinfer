@@ -180,8 +180,7 @@ pub fn SharedKept(comptime F: type) type {
             try copyPaged(c.engine.driver, c.stream, @ptrCast(@alignCast(w.saved)), pagesOf(c, w.pages), ranges, @constCast(in), false);
         }
 
-        /// The pages a state of `at` rows is on: the store's states end at a page edge, a parked stream's anywhere (its
-        /// last page partly filled, those rows in the state's own file).
+        /// The pages a state of `at` rows is on; a parked stream's last page may be partly filled.
         fn pageCount(c: *const F.Cuda, at: u32) !usize {
             const tokens = c.kv.pool.?.layout.page_tokens;
             return (at + tokens - 1) / tokens;
@@ -323,8 +322,7 @@ pub fn policyOf(c: anytype) [13]u64 {
     grids.update(std.mem.asBytes(&k.fp8.resident));
     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
-    // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile; the exact-order one keeps the exact
-    // kernels' bits, so TF_FLASHNEXT_PROMPT_MX_EXACT=1 keys as 0 does
+    // the exact-order prompt tile keeps the exact kernels' bits, so TF_FLASHNEXT_PROMPT_MX_EXACT=1 keys as MX128=0 does
     const mx_min_n: usize = if (f.mx_exact) 0 else f.mx_min_n;
     grids.update(std.mem.asBytes(&mx_min_n));
     return .{

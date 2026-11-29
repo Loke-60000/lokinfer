@@ -1,5 +1,4 @@
-//! TENSORFOLD_ROWS_ASYNC=1's writer: an evicted state handed over returns at once, is written between pumps, read back
-//! equal, sealed under a key, and given up whole (no `.part` file, its memory released) on a failure or a close.
+//! TENSORFOLD_ROWS_ASYNC=1: handed over at once, written between pumps, read back equal, sealed, dropped whole on fail.
 const std = @import("std");
 const platform = @import("sys");
 const pc = @import("prompt_cache.zig");

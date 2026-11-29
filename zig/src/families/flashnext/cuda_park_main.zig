@@ -1,9 +1,4 @@
-//! flashnext-park-gpu: a pool lane parked and returned on the device (TENSORFOLD_PREEMPT_TURN), no model needed. The
-//! pool carries the MTP head's rows on its pages, as a serving load with the head does, and the parked snapshot is
-//! labelled with the head's format, as the disk tier's whole check wants.
-//! Lane A's pages and run hold a pattern at 600 rows (its last page partial). Its paged snapshot and disk image are
-//! taken as a park takes them, the lane closes and the whole arena is overwritten. The image then goes into new pages
-//! and a new lane B as a return puts it, and B's image must equal A's byte for byte.
+//! flashnext-park-gpu (TENSORFOLD_PREEMPT_TURN): a pool lane with the head's rows parked and returned byte for byte.
 const std = @import("std");
 const cuda = @import("cuda");
 const fx = @import("flashnext");

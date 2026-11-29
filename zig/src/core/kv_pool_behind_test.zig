@@ -1,5 +1,4 @@
-//! TENSORFOLD_ROWS_ASYNC through a lane host: a lone request whose lane open evicts a big state written behind waits
-//! for its pages to be copied out, then runs; it is never refused as if nothing could free them.
+//! TENSORFOLD_ROWS_ASYNC: a lone request whose lane open evicts a state written behind waits for it, never refused.
 const std = @import("std");
 const lanes = @import("lanes");
 const api = @import("engine_api");
@@ -13,8 +12,7 @@ const testing = std.testing;
 const page = 256; // tokens a page holds
 const row = 4; // bytes a token's row takes
 
-/// A family over the pool: a kept state is 16 bytes of its own beside its rows, which live on its pages (host memory
-/// standing in for the device); written behind, its image is read through a `Held`.
+/// A family over the pool: 16 bytes per kept state beside rows on its pages (host memory); read behind through `Held`.
 const Family = struct {
     mem: [8][page * row]u8 = @splat(@splat(0)),
     live: usize = 0,

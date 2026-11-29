@@ -184,11 +184,9 @@ pub const Backend = struct {
         reports_fill: bool = false,
         /// The stream left the rounds: free its caches and held drafts (a parked stream's: its record on disk).
         release: *const fn (ptr: *anyopaque, s: *Stream) void,
-        /// TENSORFOLD_PREEMPT_TURN: a detached stream's caches leave the device for disk and its lane is freed; on an
-        /// error they stay in place, the stream unchanged. Rows written at its last park are not written again.
+        /// TENSORFOLD_PREEMPT_TURN: caches to disk, lane freed, last park's rows not rewritten; errors change nothing.
         park: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
-        /// A parked stream's caches back in a lane, bit for bit as they left (`cache_len` and `pending` unchanged).
-        /// error.LaneMemory: no room yet; error.Pending: its read is not in yet. Both leave it parked.
+        /// A parked stream back in a lane bit for bit; LaneMemory (no room) and Pending (read not in) leave it parked.
         unpark: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Whether a park still holds memory while its caches are copied out: it comes back soon, so no other park.
         park_busy: ?*const fn (ptr: *anyopaque) bool = null,

@@ -19,8 +19,7 @@ pub const Kind = enum(u32) { block = 1, state = 2 };
 /// A trailer flag: the payload and metadata are sealed under TENSORFOLD_ROWS_KEY_FILE's key (bit 0 is a state's own).
 pub const sealed: u32 = 2;
 
-/// A trailer flag: the payload is packed frames (TENSORFOLD_ROWS_COMPRESS, rows_pack.zig), sealed after packing, and
-/// the trailer's `reserved` word holds its length unpacked.
+/// Trailer flag: payload is packed frames (rows_pack.zig), sealed after packing; `reserved` holds its unpacked length.
 pub const packed_flag: u32 = 4;
 
 /// A file's payload bytes once read: unpacked when it is packed.
@@ -358,8 +357,7 @@ pub fn open(file: [:0]const u8, kind: Kind, name: ?Name, key: ?aead.Key) !Opened
 /// Where a writer's packing buffers and a packed payload's read live (page-sized, freed whole).
 const pack_memory = std.heap.page_allocator;
 
-/// The payload into `into`, checked against its hash (and opened, sealed), unpacked when it is packed: its first
-/// `rawLen` bytes. A packed payload is read into a buffer of its own first.
+/// The payload into `into`, hash-checked, opened if sealed, unpacked if packed (via own buffer); its `rawLen` bytes.
 pub fn payload(o: *const Opened, into: Stage) ![]u8 {
     if (o.trailer.flags & packed_flag == 0) return stored(o, into);
     const raw = o.trailer.reserved;
@@ -371,7 +369,7 @@ pub fn payload(o: *const Opened, into: Stage) ![]u8 {
     return into[0..@intCast(raw)];
 }
 
-/// The payload as stored into `into` (aligned reads from offset 0), checked against its hash; its first `payload` bytes.
+/// The payload as stored into `into` (aligned reads from 0), hash-checked; its first `payload` bytes.
 fn stored(o: *const Opened, into: Stage) ![]u8 {
     const n = o.trailer.payload;
     const span = std.mem.alignForward(u64, n, alignment);

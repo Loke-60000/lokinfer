@@ -285,9 +285,7 @@ pub const Pool = struct {
         return n;
     }
 
-    /// The pages eviction frees now, flagged by id: only a store holds them, no reader waits on them, and a store in the
-    /// chain frees them (Reclaim.frees), so a page on a running stream's path never counts. Admission, `fits`,
-    /// `reclaimable` and `runFits` all count these, so what they accept a promise or a claim can then place.
+    /// Pages eviction frees now (only a store holds them, no reader waits); capacity counts use these so accepts place.
     fn evictable(p: *const Pool) []const bool {
         const m = p.marks; // the slice is writable from a const pool: only the engine thread asks
         @memset(m, false);

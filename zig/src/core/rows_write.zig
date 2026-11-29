@@ -39,7 +39,7 @@ pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
     if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved) and r.due(e)) preserve(r, e, true);
 }
 
-/// Whether `e` may go to disk at all: the store is open, it holds no image, and it is not too short to pay for its write.
+/// Whether `e` may go to disk: the store is open, holds no image, and `e` is long enough to pay for its write.
 pub fn worth(r: *const Rows, e: *pc.Entry) bool {
     if (r.stopped) return false;
     if (e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) {

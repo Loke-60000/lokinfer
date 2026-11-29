@@ -1,12 +1,4 @@
-//! TENSORFOLD_PREEMPT_TURN on Flash Next: a decoding stream's lane parked on the disk tier and opened again.
-//!
-//! Park, between rounds: the pending DeltaNet rows go into the states, the run's states are copied into a paged
-//! snapshot on the device (the rows stay on the lane's pages), and the shared store's park record takes the snapshot
-//! and holds the pages the stream's rows are on until the write-behind has copied them out. The lane and its run
-//! close at once, after the stream drains.
-//! Return: the record is read back (ahead, on the I/O thread, while the stream waits) into pages it holds, a lane
-//! opens with its run, adopts those pages and takes the rest of its promise, the snapshot is restored into the run,
-//! and the head's entries are set back. The head's own rows were on the pages and came back with them.
+//! TENSORFOLD_PREEMPT_TURN on Flash Next: a decoding stream's lane parked on disk and reopened (docs/preemption.md).
 const std = @import("std");
 const lanes = @import("lanes");
 const prompt = @import("cuda_prompt.zig");
@@ -28,8 +20,7 @@ pub fn Park(comptime N: type) type {
             return pr;
         }
 
-        /// The stream's caches to the disk tier and its lane closed; an error leaves the lane as it was, and
-        /// error.Pending asks again after another round (a window still open, a late row not landed).
+        /// The stream's caches to disk and its lane closed; an error changes nothing, error.Pending retries next round.
         pub fn park(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
             const self = of(ptr);
             const pr = try store(self);
@@ -50,8 +41,7 @@ pub fn Park(comptime N: type) type {
                 try self.ops().flushLate(&l.seq, d); // pending DeltaNet rows into the states: the snapshot holds them
                 head_len = @min(d.len - d.drafted, at); // its chain's entries are drafts, which a park drops
             }
-            // the head's rows stay on the pages beside the model's; the snapshot takes the run's states alone, labelled
-            // with the head's format as the disk tier's own states are (or the tier refuses it as not whole)
+            // labelled with the head's format, whose rows stay on the pages, or the disk tier refuses it as not whole
             _, const head_kv = @import("cuda_disk.zig").View(N).formats(self);
             const saved = try snap.saveParked(self.gpa, self.engine.driver, self.stream, &l.seq, head_kv);
             const serial = self.next_park;
@@ -64,8 +54,7 @@ pub fn Park(comptime N: type) type {
             self.parked.putAssumeCapacity(s, .{ .serial = serial, .prev = prev, .head_len = head_len });
         }
 
-        /// The parked stream in a lane again, its caches as they left; error.Pending: its record is not read yet,
-        /// error.LaneMemory: no lane, run or pages now. Either leaves it parked.
+        /// The parked stream in a lane again; error.Pending (record not read) or LaneMemory (no room) leave it parked.
         pub fn unpark(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
             const self = of(ptr);
             const pr = try store(self);

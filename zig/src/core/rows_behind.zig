@@ -1,8 +1,4 @@
-//! TENSORFOLD_ROWS_ASYNC=1: an evicted state written behind, so the streams decoding meanwhile never wait on the disk.
-//! Between rounds the engine copies its image out a block or a 16 MiB piece at a time (rows_write_sync's units), at
-//! most `per_turn` bytes a turn and the store's staging permit ahead of a writer thread that packs, seals and writes
-//! them; the state's memory goes back once its last piece is copied out, however long the writing then takes. A state
-//! is published, as every write is, only once its file is whole: a lookup never finds a half-written one.
+//! TENSORFOLD_ROWS_ASYNC=1: evicted states written behind the decoding streams; docs/environment.md has the flow.
 const std = @import("std");
 const pc = @import("prompt_cache.zig");
 const image = @import("rows_image.zig");
@@ -35,8 +31,7 @@ pub const Handoff = struct {
     park: ?u64 = null, // a parked stream's record (rows_park.zig), by its serial
 };
 
-/// Called once, on the engine thread, when nothing reads the state any more: its last piece copied out, or the write
-/// given up. The entry and everything it names belong to the callee from then on.
+/// Called once on the engine thread when nothing reads the state (copied out or given up); the callee owns the entry.
 pub const Release = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, e: *pc.Entry) void };
 
 const Kind = enum { block, piece, state, abort };
@@ -138,8 +133,7 @@ const Pipe = struct {
     }
 };
 
-/// The state being written: its job (rows_write_sync's), what the state file's metadata and the index need once the
-/// entry is gone, and how far the copying and the writing got.
+/// The state being written: its job, what its metadata and the index need once the entry is gone, and the progress.
 const Current = struct {
     job: *sync.Job,
     handoff: Handoff,
@@ -213,8 +207,7 @@ pub fn hand(r: *Rows, h: Handoff) void {
     };
 }
 
-/// The engine's turn between rounds: finished writes published, then pieces copied out while the writer has room.
-/// Whether it did anything.
+/// The engine's turn between rounds: finished writes published, then pieces copied out; whether it did anything.
 pub fn pump(r: *Rows) bool {
     const b = r.behind orelse return false;
     var did = reap(r, b);
@@ -233,8 +226,7 @@ pub fn pump(r: *Rows) bool {
     return did;
 }
 
-/// Every state that `prompt` would read back once written, written now: a lookup waits for it rather than prefill
-/// what the disk is about to hold. Whether it waited.
+/// Writes now every state `prompt` would read back, so a lookup never prefills what disk will hold; whether it waited.
 pub fn settle(r: *Rows, prompt: []const u32) bool {
     const b = r.behind orelse return false;
     var last: ?u64 = null; // the order of the last state it extends: those before it go first
@@ -285,8 +277,7 @@ pub fn abort(r: *Rows) void {
     }
 }
 
-/// Park record `serial`'s write given up (its stream ended): waiting, it leaves unwritten; under way, the rest of it
-/// is not written and the writer drops its file.
+/// Park record `serial` given up (its stream ended): never written if waiting, else cut short and its file dropped.
 pub fn cancelPark(r: *Rows, serial: u64) void {
     const b = r.behind orelse return;
     for (b.waiting.items, 0..) |h, i| if (h.park == serial) {
@@ -371,8 +362,7 @@ fn refuse(r: *Rows, b: *Behind, h: Handoff, err: anyerror) void {
     h.release.call(h.release.ctx, h.entry);
 }
 
-/// The next unit copied out of the state into the ring: a block the disk lacks, a piece of its own file, then its end
-/// (the state released first: nothing reads it after its last piece).
+/// The next unit into the ring (missing block, own-file piece, then end); the state is released after its last piece.
 fn produce(r: *Rows, b: *Behind, c: *Current) void {
     const op = next(r, c) catch |err| {
         c.failure = err;

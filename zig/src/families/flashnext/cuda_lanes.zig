@@ -176,13 +176,11 @@ pub fn Namespace(comptime Tri: type) type {
             marks: []const u32 = &.{},
             keeps: bool = false,
             kept: u32 = 0,
-            /// TENSORFOLD_PREEMPT_TURN: the park record it came back from, kept until a later one is written (its
-            /// blocks then need no second write).
+            /// TENSORFOLD_PREEMPT_TURN: the record it came back from, kept so a later park skips its written blocks.
             record: ?u64 = null,
         };
 
-        /// A parked stream: its record, the one before it (dropped once this one is read back), and the head's
-        /// entries, which come back on its pages.
+        /// A parked stream: its record, the one before (dropped once this is read back), and the head's entry count.
         pub const Parked = struct { serial: u64, prev: ?u64, head_len: usize };
         const parks = @import("cuda_lanes_park.zig").Park(@This());
 

@@ -1,5 +1,4 @@
-//! TENSORFOLD_PREEMPT_TURN: when a request waits for a lane, a decoding stream past its turn parks on disk and later
-//! comes back exact, so more conversations than fit take turns instead of queueing behind the ones that run.
+//! TENSORFOLD_PREEMPT_TURN: a stream past its turn parks on disk while a request waits and comes back exact.
 const std = @import("std");
 const LaneHost = @import("lane_host.zig").LaneHost;
 const Job = LaneHost.Job;
@@ -35,8 +34,7 @@ pub const Swap = struct {
 /// A return that waits this long for its record says so again, each time this long passes.
 const watchdog_ns: i96 = 10 * std.time.ns_per_s;
 
-/// After a refused park, the time requests queue as before; the next park tries the disk again.
-// ponytail: a fixed back-off; read the backend's free space and budget instead if refusals come in bursts
+/// How long requests queue as before after a refused park. ponytail: fixed; read free space if refusals burst.
 const retry_ns: i96 = 10 * std.time.ns_per_s;
 
 /// Whether the host takes turns: the setting is on and nothing turns parks off (`problem`).
@@ -44,8 +42,7 @@ pub fn on(h: *const LaneHost) bool {
     return h.turns.turn > 0 and problem(h) == null;
 }
 
-/// Why parks cannot work on this host, in words: a backend without park, or one whose load lacks what a park
-/// writes into (its own words); null: they can. A byte ledger is no reason: a park gives its lease back.
+/// Why parks cannot work on this host (no park in the backend, or its load's own words); null: they can, ledger or not.
 pub fn problem(h: *const LaneHost) ?[]const u8 {
     const b = h.core.backend;
     if (b.vtable.park == null or b.vtable.unpark == null) return "the backend cannot park a stream";
@@ -141,7 +138,7 @@ pub fn yieldTurn(h: *LaneHost) void {
     park(h, job, now);
 }
 
-/// Whether a request waits for capacity alone: a parked job or a foreground head that no lane or room takes (lock held).
+/// Whether a request waits for capacity alone: a parked job, or a foreground head no lane or room takes (lock held).
 fn waiting(h: *const LaneHost) bool {
     if (pressure.holds(h) or h.disk.holding() or h.stale.load(.acquire) or h.closing.load(.acquire)) return false;
     const full = running(h) >= laneLimit(h);

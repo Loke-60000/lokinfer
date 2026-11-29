@@ -171,9 +171,7 @@ pub const Kernels = struct {
         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
     }
 
-    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take a 128 x 128
-    /// MXFP8 tile that writes the whole sum to `y`: the relaxed one (one fp32 chain over K), or with forms.mx_exact the
-    /// exact-order one over 128 rows (the lane's bits).
+    /// nativeMatmul, but a prompt pass's wide MXFP8 projections take a 128 x 128 tile (exact order with mx_exact).
     pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
         if (prompt and k.native_lane.takesPromptMx(w, m)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
         return k.nativeMatmul(s, x, ldx, m, w, y, part, out);

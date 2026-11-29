@@ -430,8 +430,7 @@ fn now() i128 {
     return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
 }
 
-/// A lane open's promise and run claim, the shared store's evictions among them, past 20 ms: one line once it returns,
-/// so a stall in an eviction's disk write shows where it was.
+/// Logs a lane open (evictions included) past 20 ms, so a stall in an eviction's disk write shows where it was.
 fn reclaimed(t0: i128, n: usize, k: usize) void {
     const ms = @divTrunc(now() - t0, std.time.ns_per_ms);
     if (ms < 20 or @import("builtin").is_test) return;

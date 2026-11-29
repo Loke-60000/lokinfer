@@ -5,8 +5,7 @@ const std = @import("std");
 pub const Reclaim = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, want: usize) bool,
-    /// Sets `out[id]` for each page its evictions can free, as `call` reaches them, and clears it for each other page
-    /// it holds (null: every page counts, as if it held them all). `out` is indexed by page id.
+    /// Sets `out[id]` for each page its evictions free and clears it for its other pages; null: every page counts.
     frees: ?*const fn (ctx: *anyopaque, out: []bool) void = null,
 };
 

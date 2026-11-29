@@ -71,8 +71,7 @@ const Pool = struct {
     }
 };
 
-/// `turn` 0: off. `pool`: rows the fake pool holds (null: lanes alone bound the streams).
-/// `ledger`: a byte ledger of this many rows prices each request (prompt plus reply rows), as Info.ledger does.
+/// `turn` 0: off; `pool`: fake pool rows (null: lanes bound streams); `ledger`: byte ledger rows priced per request.
 const Options = struct { lanes: u32 = 1, turn: u32 = 0, drafted: bool = false, pool: ?usize = null, busy: usize = 0, ledger: ?u64 = null, problem: ?[]const u8 = null };
 
 /// A byte ledger's price of a request: one byte a row of its prompt and reply.

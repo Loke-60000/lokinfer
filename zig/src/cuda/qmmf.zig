@@ -165,9 +165,9 @@ pub const prompt_mx_shared: u32 = 2 * ((128 * 128 + 128 * group + 128 * 2 + 127)
 /// Its short-call form (64 x 64 blocks, four stages; the same bits): calls of prompt_mx_small_rows rows or fewer.
 pub const prompt_mx64_shared: u32 = 4 * ((64 * 128 + 64 * group + 64 * 2 + 127) / 128 * 128);
 pub const prompt_mx_small_rows: usize = 128;
-/// The exact-order MXFP8 prompt tile (TF_FLASHNEXT_PROMPT_MX_EXACT): one K slice takes the relaxed tile's two stages and
-/// two blocks an SM; K slices take three stages and one block of sixteen warps.
+/// The exact-order tile (TF_FLASHNEXT_PROMPT_MX_EXACT) on one K slice: the relaxed tile's two stages, two blocks an SM.
 pub const prompt_mxe_shared: u32 = prompt_mx_shared;
+/// Its K-sliced form: three stages and one block of sixteen warps.
 pub const prompt_mxe_split_shared: u32 = 3 * ((128 * 128 + 128 * group + 128 * 2 + 127) / 128 * 128);
 
 pub fn promptK32Symbol(comptime out: Out) [:0]const u8 {
@@ -277,10 +277,9 @@ pub const Lane = struct {
         l.prompt_sms = @intCast(@max(sms, 1));
     }
 
-    /// The MXFP8 prompt tiles (qmmf.cu prompt_mx_body) for MXFP8 weights `min_n` columns wide or more; 0: not loaded.
-    /// `exact`: prompt calls take the exact-order tile (the exact kernels' bits), else the relaxed one, which only families
-    /// whose prompt passes may leave those bits ask for. Both sets load either way.
+    /// The MXFP8 prompt tiles for weights `min_n` columns or wider (0: none); `exact` keeps the exact kernels' bits.
     pub fn loadPromptMx(l: *Lane, min_n: usize, exact: bool) !void {
+        // both sets load either way; only families whose prompt passes may leave the exact bits ask for the relaxed one
         if (min_n == 0) return;
         l.prompt_mx = try loadPromptMxSet(l.mod, .{ .{ "tf_qmmf_prompt_mx_bf16", "tf_qmmf_prompt_mx64_bf16" }, .{ "tf_qmmf_prompt_mx_f32", "tf_qmmf_prompt_mx64_f32" } }, .{ prompt_mx_shared, prompt_mx64_shared });
         l.prompt_mxe = try loadPromptMxSet(l.mod, .{ .{ "tf_qmmf_prompt_mxe_bf16", "tf_qmmf_prompt_mxe_split_bf16" }, .{ "tf_qmmf_prompt_mxe_f32", "tf_qmmf_prompt_mxe_split_f32" } }, .{ prompt_mxe_shared, prompt_mxe_split_shared });
@@ -327,18 +326,14 @@ pub const Lane = struct {
             2 * promptBlocks(m, w.n) > l.prompt_sms;
     }
 
-    /// Whether a prompt pass's call of `m` rows takes an MXFP8 prompt tile: loaded, an MXFP8 weight `prompt_mx_min` wide or
-    /// more and, for the exact-order tile, over prompt_mx_small_rows rows and a weight of one K slice. Shorter calls and
-    /// sliced weights stay on the exact lane, same bits: on a GB10 the sliced form (16 warps, one block per SM) ran 4 to 35%
-    /// behind the lane, while one slice ran 14 to 16% ahead of it (qmmf-prompt-mx-exact, 1,024 and 3,072 rows).
+    /// Whether a prompt pass's call of `m` rows takes an MXFP8 prompt tile; others stay on the exact lane, same bits.
     pub fn takesPromptMx(l: Lane, w: Weight, m: usize) bool {
+        // on a GB10 the exact tile's sliced form ran 4 to 35% behind the lane, one slice 14 to 16% ahead of it
         if (l.prompt_mx_exact and (m <= prompt_mx_small_rows or slices(w) > 1)) return false;
         return l.prompt_mx != null and l.prompt_mx_min != 0 and w.mode == .mxfp8 and w.n >= l.prompt_mx_min;
     }
 
-    /// y [m, n] = x times an MXFP8 weight on a 128 x 128 prompt tile, written as `out` says: the exact-order tile when
-    /// loaded so, else the relaxed one whose block scales ride in the B fragment (one fp32 chain over K, no K slices; not
-    /// the exact kernels' bits, takesPromptMx gates it).
+    /// y [m, n] = x times an MXFP8 weight on a 128 x 128 prompt tile, exact or relaxed as loaded (takesPromptMx gates).
     pub fn matmulPromptMx(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out) !void {
         if (l.prompt_mx_exact) return l.matmulPromptMxExact(s, x, ldx, m, w, y, out);
         return l.matmulPromptMxTile(s, x, ldx, m, w, y, out, m <= prompt_mx_small_rows);
@@ -351,7 +346,7 @@ pub const Lane = struct {
         try launchPromptMx(s, fns[@backingInt(out)][@intFromBool(small)], tile, if (small) 128 else 256, if (small) prompt_mx64_shared else prompt_mx_shared, x, ldx, m, w, y, null);
     }
 
-    /// The exact-order tile at any rows: matmulOut's bits for every output, the weight's K slices summed as its lane sums them.
+    /// The exact-order tile at any rows: matmulOut's bits for every output, K slices summed as the lane sums them.
     pub fn matmulPromptMxExact(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out) !void {
         const fns = l.prompt_mxe orelse return error.PromptTileUnavailable;
         const sk = slices(w);

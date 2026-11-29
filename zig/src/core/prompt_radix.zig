@@ -671,11 +671,9 @@ pub const Store = struct {
     }
 
     /// Evicts until `want` pool pages are free and not promised; false when the tree cannot give that many now.
-    /// With evictions written behind (TENSORFOLD_ROWS_ASYNC) an evicted state's pages come back only once it is copied
-    /// out: they count as coming, so it evicts no more than the want needs, and nothing while a state still holds
-    /// pages. The caller then waits for them (it is refused LaneMemory, and the host requeues it).
     pub fn reclaim(s: *Store, want: usize) bool {
         const pages = s.tree.pages;
+        // written behind (TENSORFOLD_ROWS_ASYNC), pages still copying out count as coming; the host requeues the caller
         if (s.writing()) |b| if (b.holds()) return pages.vtable.available(pages.ptr) >= want;
         // parts and tails first: their path may be in use
         if (s.partsFirst()) while (s.room() < want) {
@@ -698,8 +696,7 @@ pub const Store = struct {
         return pages.vtable.available(pages.ptr) + coming;
     }
 
-    /// Flags the pages `reclaim` can free (Reclaim.frees): the tree's, never a disk read's it holds until the tree takes
-    /// it, nor one a pinned node or a running stream's path keeps.
+    /// Flags the pages `reclaim` can free, never a held disk read's nor a pinned node's or running stream's path's.
     pub fn frees(s: *const Store, out: []bool) void {
         if (s.writing()) |b| if (b.holds()) return; // `reclaim` evicts nothing now: no page counts
         s.tree.frees(out, s.partsFirst());

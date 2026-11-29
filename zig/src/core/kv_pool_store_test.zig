@@ -80,8 +80,7 @@ const World = struct {
         s.frees(out);
     }
 
-    /// What the pool counts as reclaimable is exactly what eviction frees: a reclaim for `want` pages succeeds when
-    /// they fit, and frees every counted page, and no other, when they do not.
+    /// Reclaimable is exactly what eviction frees: `want` succeeds if it fits, else every counted page frees, no other.
     fn probe(w: *World, want: usize) !void {
         const counted = w.pool.reclaimable();
         const before = w.pool.available();

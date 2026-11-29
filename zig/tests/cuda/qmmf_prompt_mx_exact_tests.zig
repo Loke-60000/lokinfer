@@ -1,6 +1,4 @@
-//! The exact-order MXFP8 prompt tile (qmmf.cu prompt_mx_body EXACT, TF_FLASHNEXT_PROMPT_MX_EXACT) against the exact lane:
-//! at each shape, how many outputs differ in bits from the lane's (fp32 and bf16 out) for the relaxed tile and this tile,
-//! which must be none, then the median time of the three on bf16 out.
+//! The exact-order MXFP8 prompt tile against the exact lane: bit differences (must be none) and median times per shape.
 const std = @import("std");
 const cuda = @import("cuda");
 const check = @import("check.zig");
@@ -8,8 +6,7 @@ const rig = @import("flashnext_rig.zig");
 
 const Shape = struct { n: usize, k: usize };
 
-/// Widths of 1,024 to 4,096 columns and an odd multiple of 64 at Flash Next's K (2,560 inputs, 6,144 for the mixer
-/// output), then its two widest projections; the weights' K slices are 1, 2, 4 and 8 among these.
+/// Flash Next's widths at its K (2,560, or 6,144 for the mixer output), covering K slices of 1, 2, 4 and 8.
 const shapes = [_]Shape{
     .{ .n = 1024, .k = 2560 },
     .{ .n = 2048, .k = 2560 },

@@ -97,10 +97,9 @@ pub const Hit = struct {
 };
 
 /// TF_KV_SHARE's disk tier: a state written before it goes (its tokens and `ahead` more, its pages in token order).
-/// `leaving`: the tree drops the state next, so the spill may take its snapshot and write it behind (true: taken, the
-/// tree must not drop it); else the state stays (a closing server's) and is written now.
 pub const Spill = struct {
     ctx: *anyopaque,
+    /// `leaving`: the spill may take the snapshot to write behind (true: the tree keeps it), else it writes now.
     call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32, leaving: bool) bool,
 };
 
@@ -513,19 +512,16 @@ pub const Tree = struct {
         for (n.kids.items) |k| t.weakestLeaf(k, best);
     }
 
-    /// Sets `out[id]` for each page Store.reclaim's evictions free when they run to the end, and clears it for each
-    /// other page the tree's states hold. A state goes when partVictim takes it (`parts_first`, a part or tail page
-    /// the tree alone holds) or evictLeaf does (an unpinned leaf nobody else holds, once its kids went); a node goes
-    /// once its kids and states have, so an idle page above a running stream's or a pinned node never counts. A page
-    /// named twice is set only when every name of it goes: one pass sets, the next clears.
+    /// Sets `out[id]` for each page Store.reclaim's evictions free when run to the end, and clears other held pages.
     pub fn frees(t: *const Tree, out: []bool, parts_first: bool) void {
+        // a page named twice is set only when every name goes, so one pass sets and the next clears
         _ = t.mark(t.root, out, parts_first, true);
         _ = t.mark(t.root, out, parts_first, false);
     }
 
-    /// One pass of `frees` over `n` and below it, setting the names that go (`set`) or clearing the rest; whether
-    /// `n` leaves the tree.
+    /// One `frees` pass over `n` and below, setting the names that go (`set`) or clearing the rest; whether `n` goes.
     fn mark(t: *const Tree, n: *const Node, out: []bool, parts_first: bool, set: bool) bool {
+        // a state goes to partVictim (a sole-held part or tail) or evictLeaf; a node once its kids and states went
         var kids = true;
         for (n.kids.items) |k| kids = t.mark(k, out, parts_first, set) and kids;
         const leaf = n.pins == 0 and kids and isLeaf(n) and t.idle(n);
@@ -557,8 +553,7 @@ pub const Tree = struct {
         return false;
     }
 
-    /// Whether `n` counts as a leaf once its kids are gone: any node but the root, which only for its tails' pages (a
-    /// state below the first page holds none: evicting it frees none).
+    /// Whether `n` is a leaf once its kids went: any node but the root, which only with tail pages to free.
     fn isLeaf(n: *const Node) bool {
         return n.parent != null or for (n.tails.items) |e| {
             if (e.tail.?.ids.len > 0) break true;

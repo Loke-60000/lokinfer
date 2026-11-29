@@ -1,5 +1,4 @@
-//! TENSORFOLD_ROWS_COMPRESS=1: a state written packed by any of the three writers reads back as it was kept, sealed or
-//! not, and a store that packs still reads the plain files written before.
+//! TENSORFOLD_ROWS_COMPRESS=1: packed states from all three writers read back as kept, and plain files still read.
 const std = @import("std");
 const platform = @import("sys");
 const pc = @import("prompt_cache.zig");

@@ -1,8 +1,4 @@
-//! Park records (TENSORFOLD_PREEMPT_TURN): a decoding stream's state written behind as any evicted state is, under a
-//! name of its own. Its block files are the disk tier's (named by their tokens, written once, shared with every
-//! state); the record pins them, no cap evicts it, its bytes count against its own daily allowance, and it is
-//! deleted when its stream comes back for good or ends. A record left by a crash fails the startup scan's name check
-//! and is deleted there.
+//! Park records (TENSORFOLD_PREEMPT_TURN): a parked stream's state written behind under its own name (preemption.md).
 const std = @import("std");
 const pc = @import("prompt_cache.zig");
 const chain = @import("rows_chain.zig");
@@ -45,8 +41,7 @@ pub fn spent(r: *Rows, bytes: u64) void {
     r.addDay("parked", bytes);
 }
 
-/// `h` (its entry the stream's state, its release what gives the stream's memory back) written behind as record
-/// `serial`; error.RowsSync: the store writes synchronously and parks need the writer thread.
+/// `h` (the stream's state and memory release) written behind as record `serial`; error.RowsSync: no writer thread.
 pub fn hand(r: *Rows, serial: u64, h: behind.Handoff) !void {
     if (r.behind == null) return error.RowsSync;
     if (r.parks.contains(serial)) return error.ParkTaken;
@@ -83,9 +78,7 @@ pub fn failed(r: *Rows, serial: u64, err: anyerror) void {
     if (rec.phase == .writing) rec.* = .{ .phase = .failed, .failure = err };
 }
 
-/// Record `serial`'s files read ahead on the I/O thread while its stream waits; false when nothing reads ahead.
-/// Asked once a written record: a later ask is false, so a return whose read finished reads it instead of waiting on
-/// a read that is already in (the prefetcher names a read it holds whether or not it is still going).
+/// Record `serial` read ahead while its stream waits; false if none reads ahead or asked before, so a return reads it.
 pub fn readAhead(r: *Rows, serial: u64) bool {
     const f = r.fetch orelse return false;
     const rec = r.parks.getPtr(serial) orelse return false;

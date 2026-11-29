@@ -185,8 +185,7 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
     };
     @import("lane_host_ledger.zig").release(h, job); // it promises again when it is next taken
     const others = @import("lane_host_preempt.zig").running(h); // a parked job holds no memory that could come back
-    // with nothing else running no memory comes back (it would wait forever), unless a state written behind still
-    // holds pages: they come back once it is copied out
+    // nothing else running frees no memory (it would wait forever), unless a state written behind still holds pages
     const writing = @import("lane_host_rows.zig").writing(h);
     const waits = (always or others > 0 or writing) and blk: {
         h.queued.insert(h.gpa, 0, job) catch break :blk false;

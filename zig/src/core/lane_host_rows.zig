@@ -93,8 +93,7 @@ pub fn writing(h: *const LaneHost) bool {
     return r.behind.?.holds();
 }
 
-/// The engine loop's idle turn (under the lock): when `ready`, the lock let go and one block written; true if so.
-/// A state written behind goes first, whatever waits: a request may wait for the pages it gives back.
+/// Idle turn (locked): when `ready`, unlock and write one block, true if so; behind states first, requests need pages.
 pub fn idle(h: *LaneHost) bool {
     if (behind(h)) |r| if (r.behind.?.busy()) {
         h.unlock();

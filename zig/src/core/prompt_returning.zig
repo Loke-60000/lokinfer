@@ -1,6 +1,4 @@
-//! TENSORFOLD_ROWS_RETURNING=1: the disk tier writes only the states of conversations that came back. The page store
-//! (prompt_radix) and the copy store (prompt_cache) both remember the states they let go unwritten here, so a later
-//! prompt that begins like one is that conversation coming back.
+//! TENSORFOLD_ROWS_RETURNING=1: both stores remember states let go unwritten; only conversations that come back write.
 const std = @import("std");
 
 /// TENSORFOLD_ROWS_RETURNING=1, as the profile registry resolves it (exactly 1; unset, empty and 0 are off).
@@ -8,8 +6,7 @@ pub fn fromEnv() bool {
     return std.mem.eql(u8, @import("profile").get(.TENSORFOLD_ROWS_RETURNING) orelse "", "1");
 }
 
-/// Prompts as their length and a hash of their first tokens: states evicted without a disk write, or lookups that
-/// came back. A prompt that starts like one is that conversation.
+/// Prompts by length and a hash of their first tokens (evicted unwritten, or came back); one starting like it returns.
 pub const Gone = struct {
     const slots = 64;
     const head = 4096; // tokens hashed: a long prompt's start tells its conversation
@@ -34,8 +31,7 @@ pub const Gone = struct {
     }
 };
 
-/// The copy store's rule. It has no pass that owns its keeps, so a lookup that came back (it found a state, or began
-/// like one gone unwritten) is remembered by its prompt, and a keep under that prompt (or one it starts) came back.
+/// The copy store's rule: no pass owns its keeps, so it remembers lookups that came back and writes keeps under them.
 pub const Rule = struct {
     on: bool = false,
     gone: Gone = .{},
@@ -52,8 +48,7 @@ pub const Rule = struct {
         return r.on and r.back.matches(prompt);
     }
 
-    /// Whether a state of `tokens` leaving the store is written; a state of a conversation that never came back (not
-    /// `returning`) is remembered as gone instead.
+    /// Whether a state of `tokens` leaving the store is written; one not `returning` is remembered as gone instead.
     pub fn writes(r: *Rule, tokens: []const u32, returning: bool) bool {
         if (!r.on or returning) return true;
         r.gone.add(tokens);

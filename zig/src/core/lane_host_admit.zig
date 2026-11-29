@@ -59,8 +59,7 @@ fn chooseAt(h: *LaneHost, now: i96) ?usize {
     } else return null;
     const first = promoted(h, now, ordinary);
     if (h.info_.admit == null and !ledger.priced(h)) return first;
-    // alone: the whole pool is free (kept prefixes give their blocks back); a ledger counts leases, not live streams;
-    // not while a state written behind holds pages: the head waits for them as for a stream's
+    // alone: whole pool free; a ledger counts leases, not streams; pages held by a state written behind make it wait
     const alone = if (ledger.priced(h)) !ledger.outstanding(h) else h.core.activeCount() == 0;
     if (alone and !@import("lane_host_rows.zig").writing(h)) return first;
     const head = h.queued.items[first];

@@ -1,5 +1,4 @@
-//! Park records: written behind under their own name, read back equal, their blocks written once, never a lookup's or
-//! the cap's, charged to their own allowance, and gone (file, unpinned blocks, memory) when dropped.
+//! Park records: own name, read back equal, blocks written once, no lookup or cap, own allowance, gone when dropped.
 const std = @import("std");
 const platform = @import("sys");
 const pc = @import("prompt_cache.zig");
@@ -99,8 +98,7 @@ test "park records: written behind under their own name, read back equal, a late
     const back = try park.read(r, 1);
     defer f.snapshots().vtable.drop(&f, back);
     try expectImage(&f, back, 700);
-    // the stream came back, ran on and parked again, longer: its first record pins its blocks until the second is
-    // written, so they are not written again
+    // came back, ran on and parked again longer: the first record pins its blocks until the second is written
     const second = try Handed.make(&f, &p, 1300);
     defer gpa.destroy(second);
     const whole = f.snapshots().vtable.bytes(&f, 1300);
