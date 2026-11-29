@@ -36,7 +36,7 @@ pub fn imageNoted(s: *const pc.Store, tokens: []const u32) bool {
 pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
     if (!worth(r, e)) return;
     sync.queued(r, e, starts);
-    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
+    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved) and r.due(e)) preserve(r, e, true);
 }
 
 /// Whether `e` may go to disk at all: the store is open, it holds no image, and it is not too short to pay for its write.
@@ -81,7 +81,7 @@ fn blocked(r: *const Rows) bool {
 
 /// A spill copies the entry before RAM releases it, without waiting for filesystem work or a byte permit.
 pub fn evicted(r: *Rows, e: *pc.Entry) void {
-    if (r.spill == .off) return;
+    if (r.spill == .off or !r.due(e)) return;
     preserve(r, e, false);
 }
 
@@ -129,6 +129,10 @@ pub fn step(r: *Rows) bool {
     reap(r);
     if (r.stopped or blocked(r) or (r.spill == .evicted and r.flush_clock == null)) return false;
     const q = r.queue.pop() orelse return false;
+    if (!r.due(q.entry)) { // not a returning conversation's: never written (TENSORFOLD_ROWS_RETURNING)
+        r.gpa.free(q.starts);
+        return true;
+    }
     return stage(r, q, true, false) != .waiting;
 }
 

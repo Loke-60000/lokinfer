@@ -108,6 +108,7 @@ pub const Entry = struct {
     serial: u64 = 0, // the store's count when it was kept: names it while no lookup borrows it (reborrow)
     ext: std.ArrayList(*Entry) = .empty, // live extensions born no earlier
     own: []u32 = &.{}, // the kept prompt's one copy, which `tokens` and at first `last` slice (empty: they own theirs)
+    returning: bool = false, // its conversation came back: resumed, or kept under a lookup that came back (TENSORFOLD_ROWS_RETURNING)
 };
 pub const Counts = struct { hits: u64 = 0, misses: u64 = 0, kept: u64 = 0, evicted: u64 = 0, refused: u64 = 0, failed: u64 = 0, trimmed: u64 = 0 };
 pub const RestoreDetails = @import("prompt_cache_restore.zig").Details;
@@ -153,6 +154,7 @@ pub const Store = struct {
     resume_carry: @import("prompt_cache_decay.zig").Credit = .{},
     partial: bool = false, // every mark past the budget: keep the furthest state it holds (prompt_cache_fit.zig)
     repeat_log: @import("prompt_cache_repeat.zig").Log = .{},
+    returning: @import("prompt_returning.zig").Rule = .{}, // TENSORFOLD_ROWS_RETURNING: which states the disk tier writes
     const SHARED_KEYS = 64;
     pub const lookupUserImages = images.lookupUser;
     pub const keepBornImages = images.keepBorn;
@@ -192,7 +194,7 @@ pub const Store = struct {
         policy.unlink(s, e);
         s.held -= e.bytes;
         // Clear and failed restores must not publish invalid state; backend expiry is still spillable.
-        if (s.disk) |r| if (!e.expired or e.removed_as == .expired) rows.write.evicted(r, e);
+        if (s.disk) |r| if (!e.expired or e.removed_as == .expired) if (s.returning.writes(e.tokens[0..e.at], e.returning or e.shared)) rows.write.evicted(r, e);
         s.free(e);
     }
 
@@ -361,6 +363,7 @@ pub const Store = struct {
         else
             s.find(prompt, starts, spans);
         @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
+        s.returning.looked(prompt, e != null);
         if (e == null) s.counts.misses += 1;
         const miss = @import("prompt_cache_miss.zig").derive(s, prompt, starts, spans, e);
         if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;

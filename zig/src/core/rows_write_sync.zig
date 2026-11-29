@@ -120,6 +120,10 @@ pub fn nowNs() i128 {
 fn start(r: *Rows) bool {
     if (r.spill == .evicted and r.flush_clock == null) return false;
     const q = r.queue.pop() orelse return false;
+    if (!r.due(q.entry)) { // not a returning conversation's: never written (TENSORFOLD_ROWS_RETURNING)
+        r.gpa.free(q.starts);
+        return true;
+    }
     _ = begin(r, q);
     return true;
 }

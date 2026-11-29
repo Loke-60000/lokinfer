@@ -67,31 +67,8 @@ pub const Entry = struct {
     returning: bool = false,
 };
 
-/// States evicted without a disk write, each as its length and a hash of its first tokens: a later prompt that starts
-/// like one is that conversation coming back.
-pub const Gone = struct {
-    const slots = 64;
-    const head = 4096; // tokens hashed: a long prompt's start tells its conversation
-    at: [slots]u32 = @splat(0),
-    hash: [slots]u64 = @splat(0),
-    next: usize = 0,
-
-    fn key(tokens: []const u32) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens[0..@min(tokens.len, head)]));
-    }
-
-    pub fn add(g: *Gone, tokens: []const u32) void {
-        g.at[g.next] = @intCast(tokens.len);
-        g.hash[g.next] = key(tokens);
-        g.next = (g.next + 1) % slots;
-    }
-
-    /// Whether `prompt` begins like a state evicted unwritten.
-    pub fn matches(g: *const Gone, prompt: []const u32) bool {
-        for (g.at, g.hash) |at, h| if (at > 0 and at <= prompt.len and key(prompt[0..at]) == h) return true;
-        return false;
-    }
-};
+/// States evicted without a disk write (TENSORFOLD_ROWS_RETURNING): a later prompt that starts like one came back.
+pub const Gone = @import("prompt_returning.zig").Gone;
 
 /// A state the tree holds: a node's entry at its end, or one of its tails.
 pub const Found = struct {

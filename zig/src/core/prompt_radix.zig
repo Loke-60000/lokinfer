@@ -123,10 +123,8 @@ pub const Kept = struct { held: bool, shared: usize };
 /// A pass `begin` planned for `owner` (a lane): whether its conversation came back.
 const Pass = struct { owner: ?*anyopaque = null, used: bool = false, returning: bool = false };
 
-/// TENSORFOLD_ROWS_RETURNING=1, as the profile registry resolves it (exactly 1; unset, empty and 0 are off).
-pub fn returningEnv() bool {
-    return std.mem.eql(u8, @import("profile").get(.TENSORFOLD_ROWS_RETURNING) orelse "", "1");
-}
+/// TENSORFOLD_ROWS_RETURNING=1 (prompt_returning.zig).
+pub const returningEnv = @import("prompt_returning.zig").fromEnv;
 
 pub const Store = struct {
     tree: Tree,

@@ -294,3 +294,44 @@ test "spill: a state under TENSORFOLD_ROWS_MIN_TOKENS stays in RAM only, and one
         try std.testing.expectEqual(@as(u64, written), r.counts.writes);
     }
 }
+
+test "spill: TENSORFOLD_ROWS_RETURNING writes the copy store's evicted state only once its conversation came back" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [128]u8 = undefined;
+    const dir = root(&buf, "returning");
+    defer rmTree(dir);
+    var f: Fake = .{ .gpa = gpa };
+    var s = pc.Store.init(gpa, f.snapshots(), rules, one(&f, 700)); // one state at a time, 700 tokens at most
+    const r = try rows.attach(gpa, &s, options(dir, .evicted));
+    defer r.deinit();
+    defer s.deinit();
+    s.returning.on = true; // TENSORFOLD_ROWS_RETURNING=1
+    const one_off = try prompt(a, 0, 1, 700);
+    _ = try request(a, &s, &f, one_off, 600);
+    _ = try request(a, &s, &f, try prompt(a, 0, 2, 700), 600); // evicts the one-off: not written, remembered as gone
+    try std.testing.expectEqual(@as(usize, 0), r.states.items.len);
+    try std.testing.expectEqual(@as(u64, 1), s.returning.unwritten);
+    // the first conversation's next turn: nothing to resume, but it came back, so its new state is written when it goes
+    const back = try std.mem.concat(a, u32, &.{ one_off, &[_]u32{ 5, 6, 7 } });
+    const got = try request(a, &s, &f, back, 700);
+    try std.testing.expectEqual(@as(u32, 0), got.from);
+    try std.testing.expectEqual(@as(usize, 0), r.states.items.len); // the second conversation's went unwritten too
+    _ = try request(a, &s, &f, try prompt(a, 0, 3, 700), 600); // evicts the returning conversation's state: written
+    try std.testing.expectEqual(@as(usize, 1), r.states.items.len);
+    try std.testing.expectEqual(@as(u32, 700), r.states.items[0].at);
+    // a state resumed is its conversation coming back, whatever its keep was: written when it goes
+    const third = try prompt(a, 0, 3, 700);
+    try std.testing.expectEqual(@as(u32, 600), (try request(a, &s, &f, third, 600)).from);
+    _ = try request(a, &s, &f, try prompt(a, 0, 4, 700), 600);
+    try std.testing.expectEqual(@as(usize, 2), r.states.items.len);
+    try std.testing.expectEqual(@as(u64, 2), s.returning.unwritten);
+    s.returning.on = false; // off: every evicted state, as before
+    _ = try request(a, &s, &f, try prompt(a, 0, 5, 700), 600);
+    try std.testing.expectEqual(@as(usize, 3), r.states.items.len);
+    s.returning.on = true; // a planned stop's writes skip a one-off conversation's state still in RAM
+    _ = rows.write.drain(r, rows.write.nowNs() + 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 3), r.states.items.len);
+}

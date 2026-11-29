@@ -56,9 +56,9 @@ Coverage includes:
 - Every CUDA family whose host prompt cache the CUDA host builds (Nemotron, Nemotron Omni, GLM, MiniMax M3, Qwen3.5
   dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ripple,
   Inkling 2 Mini):
-  `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` and `TENSORFOLD_PROMPT_CACHE_PARTIAL`, exact `1` only.
-- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`, and `TENSORFOLD_ROWS_RETURNING` for the shared
-  store's disk tier, exact `1` only.
+  `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, `TENSORFOLD_PROMPT_CACHE_PARTIAL` and `TENSORFOLD_ROWS_RETURNING`, exact `1`
+  only.
+- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES` and `TF_FLASHNEXT_KV_PAGES_ALL`, exact `1` only.
 - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
   every stream's caches are contiguous and made at open.
 - Gemma 4 on CUDA: `TENSORFOLD_GEMMA4_KV_PAGES`, global caches in pool pages by default, where `0` keeps them linear.
@@ -88,11 +88,12 @@ holds (on a 256-token block edge when one is past it), so the next turn prefills
 instead of the whole prompt. That state may evict every other kept state. Families whose states sit on planned
 chunk starts keep nothing, as before. Off: a state past the budget is refused and nothing is evicted.
 
-`TENSORFOLD_ROWS_RETURNING=1` changes which evicted states `TF_KV_SHARE`'s store writes to its disk tier, never a
-token. An evicted state is then written only when its conversation came back (the pass that kept
-it resumed a kept state, or began like a state evicted without a write), when a later prompt resumed it, or when it is
-a shared system cut; the store remembers the last 64 unwritten states by their length and a hash of their first 4,096
-tokens. A one-off prompt never reaches the disk, and a conversation that returns after its first state was dropped
+`TENSORFOLD_ROWS_RETURNING=1` changes which evicted states the disk tier writes, never a token, for `TF_KV_SHARE`'s
+store and for the host prompt cache alike. An evicted state is then written only when its conversation came back (the
+pass that kept it resumed a kept state, or began like a state evicted without a write), when a later prompt resumed
+it, or when it is a shared system cut; the store remembers the last 64 unwritten states by their length and a hash of
+their first 4,096 tokens. The host prompt cache remembers the last 64 prompts that came back the same way, and a state
+kept under one of them came back. A one-off prompt never reaches the disk, and a conversation that returns after its first state was dropped
 prefills once more, then its states are written. A planned stop's writes follow the same rule. Off (unset or `0`):
 every evicted state is written, as before.
 

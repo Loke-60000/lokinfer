@@ -91,6 +91,8 @@ pub fn attach(gpa: Allocator, store: *pc.Store, o: Options) !*Rows {
     const r = try Rows.open(gpa, store.family, o);
     r.staging_bytes = @max(o.staging_bytes, @min(write.coldCharge(r, o.longest) catch 0, store.budget)); // unpriced: the floor
     store.disk = r;
+    store.returning.on = @import("prompt_returning.zig").fromEnv(); // TENSORFOLD_ROWS_RETURNING, as the page store
+    r.rule = &store.returning;
     if (o.slots) |n| store.most = n;
     return r;
 }
@@ -138,6 +140,7 @@ pub const Rows = struct {
     key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
     behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
     compress: bool = false, // TENSORFOLD_ROWS_COMPRESS=1: every payload written packed (rows_pack.zig), then sealed
+    rule: ?*const @import("prompt_returning.zig").Rule = null, // the copy store's TENSORFOLD_ROWS_RETURNING rule
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
@@ -197,6 +200,12 @@ pub const Rows = struct {
         gpa.free(s.tokens);
         gpa.free(s.spans);
         gpa.free(s.starts);
+    }
+
+    /// Whether a kept entry is worth its write now: under TENSORFOLD_ROWS_RETURNING, only a returning conversation's.
+    pub fn due(r: *const Rows, e: *const pc.Entry) bool {
+        const rule = r.rule orelse return true;
+        return !rule.on or e.returning or e.shared;
     }
 
     /// A disk restore can need more storage than saving a resident state whose rows stay in the live pool.
