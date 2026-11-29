@@ -2,7 +2,7 @@ name: No GPU
 
 on:
   push:
-    branches: [main]
+    branches: [main, main-gl]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
