@@ -424,8 +424,9 @@ pub const Pool = struct {
 };
 
 fn now() i128 {
-    var t: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    const c = @import("sys").c;
+    var t: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &t);
     return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
 }
 

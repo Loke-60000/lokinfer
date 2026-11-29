@@ -115,12 +115,6 @@ fn rows(a: std.mem.Allocator, n: usize, seed: u64) ![]u8 {
     return out;
 }
 
-fn now() i128 {
-    var t: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &t);
-    return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
-}
-
 /// `bytes` packed frame by frame, as a writer appends them.
 fn packAll(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var p = try Packer.init(a);
@@ -167,6 +161,7 @@ test "rows pack: bf16 rows, random bytes, an odd length and nothing at all decod
 test "rows pack: ratio and time a GiB on bf16 rows (TF_ROWS_PACK_BENCH=1 prints them)" {
     const a = testing.allocator;
     if (!std.mem.eql(u8, std.mem.span(std.c.getenv("TF_ROWS_PACK_BENCH") orelse ""), "1")) return;
+    const now = @import("rows_io.zig").nowNs;
     const raw = try rows(a, 64 << 20, 11); // 128 MiB
     defer a.free(raw);
     var t0 = now();
