@@ -27,4 +27,6 @@ test {
     _ = @import("cache_salt_key.zig"); // and its disk test
     _ = @import("rows_restore_burst_test.zig");
     _ = @import("rows_image_note_test.zig");
+    _ = @import("rows_seal.zig");
+    _ = @import("rows_seal_test.zig");
 }

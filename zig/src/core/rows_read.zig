@@ -42,7 +42,7 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges: 
     const n = image.total(ranges);
     var buf: [1200]u8 = undefined;
     const p = try file.path(&buf, r.dir, &chain.hex(name), ext, false);
-    var o = file.open(p, kind, name) catch |err| return bad(r, name, ext, err);
+    var o = file.open(p, kind, name, r.key) catch |err| return bad(r, name, ext, err);
     defer o.close();
     if (o.trailer.payload != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
     const stage = try r.staged(n);
@@ -67,7 +67,10 @@ fn scatter(r: *Rows, name: Name, ext: []const u8, saved: pc.Saved, ranges: []con
 /// A file that failed its checks deleted, with every state that names it; the error passed on.
 fn bad(r: *Rows, name: Name, ext: []const u8, err: anyerror) anyerror {
     r.counts.failed += 1;
-    pc.note("imprint: a disk {s} failed its check ({s}); it and the states naming it are forgotten", .{ if (std.mem.eql(u8, ext, ".blk")) "block" else "state", @errorName(err) });
+    const what = if (std.mem.eql(u8, ext, ".blk")) "block" else "state";
+    if (err == error.RowsAuth) {
+        pc.note("imprint: disk {s} {s}{s} failed authentication (altered, or sealed under another key); it and the states naming it are forgotten", .{ what, chain.hex(name), ext });
+    } else pc.note("imprint: a disk {s} failed its check ({s}); it and the states naming it are forgotten", .{ what, @errorName(err) });
     write.fence(r);
     rows_store.unlinkName(r.dir, name, ext);
     if (std.mem.eql(u8, ext, ".blk")) _ = r.blocks.remove(chain.stem(name));
@@ -97,7 +100,7 @@ fn present(r: *Rows, i: usize) !void {
     const st = r.states.items[i];
     var buf: [1200]u8 = undefined;
     const p = try file.path(&buf, r.dir, &chain.hex(st.name), ".st", false);
-    var o = file.open(p, .state, st.name) catch |err| return bad(r, st.name, ".st", err);
+    var o = file.open(p, .state, st.name, r.key) catch |err| return bad(r, st.name, ".st", err);
     defer o.close();
     if (o.trailer.block != r.keying.block or o.trailer.at != st.at) return bad(r, st.name, ".st", error.RowsRead);
 }

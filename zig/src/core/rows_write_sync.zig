@@ -203,7 +203,7 @@ fn unit(r: *Rows, j: *Job) !void {
         const n = image.total(ranges.items);
         const stage = try r.staged(n);
         try gather(r.family.ptr, j.entry.saved, ranges.items, stage[0..@intCast(n)]);
-        var wr = try file.Writer.open(r.dir, &chain.hex(w.name), ".blk");
+        var wr = try file.Writer.open(r.dir, &chain.hex(w.name), ".blk", r.key);
         errdefer wr.abort();
         wr.io = r.file_io;
         try wr.append(stage[0..@intCast(n)]);
@@ -215,7 +215,7 @@ fn unit(r: *Rows, j: *Job) !void {
         return;
     }
     if (j.writer == null) {
-        j.writer = try file.Writer.open(r.dir, &chain.hex(j.name), ".st");
+        j.writer = try file.Writer.open(r.dir, &chain.hex(j.name), ".st", r.key);
         j.writer.?.io = r.file_io;
     }
     if (j.own_i < j.own.len) {

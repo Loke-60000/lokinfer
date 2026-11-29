@@ -81,7 +81,7 @@ fn footprint() ?[2]u64 {
 /// One file of the rows store, as its writer lays it out; a stub payload, since startup reads only the tail.
 fn writeFile(dir: []const u8, name: rows.chain.Name, kind: rows.file.Kind, at: u32, pieces: []const []const u8) !void {
     const stem = rows.chain.hex(name);
-    var w = try rows.file.Writer.open(dir, &stem, if (kind == .state) ".st" else ".blk");
+    var w = try rows.file.Writer.open(dir, &stem, if (kind == .state) ".st" else ".blk", null);
     errdefer w.abort();
     if (kind == .state) try w.append(&@as([8]u8, @splat(0)));
     _ = try w.finish(.{ .kind = @backingInt(kind), .payload = 0, .payload_hash = 0, .name = name, .at = at, .block = rows.block_tokens }, pieces, false);
@@ -273,7 +273,7 @@ fn walk(a: Allocator, dir: [:0]const u8, what: Walk) !i128 {
         const p = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0);
         if (what == .blocks and std.mem.endsWith(u8, name, ".blk")) _ = try dirs.fileBytes(p);
         if (what == .states and std.mem.endsWith(u8, name, ".st")) {
-            var o = try rows.file.open(p, .state, null);
+            var o = try rows.file.open(p, .state, null, null);
             defer o.close();
             a.free(try rows.file.meta(&o, a));
         }

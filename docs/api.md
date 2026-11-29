@@ -1654,6 +1654,17 @@ engine closes, at a planned stop (SIGTERM or SIGINT) or an idle unload, it saves
 within the same disk cap and 20-second stop budget. While other streams run, a queued request whose state is on disk has
 it read ahead on an I/O thread, as described above.
 
+The files on disk hold each state's token ids, so anyone who can read the folder can recover the conversation text.
+To encrypt them, set `TENSORFOLD_ROWS_KEY_FILE` to the path of a file that holds a 256-bit key, either as 32 raw bytes
+or as 64 hex digits, such as the output of `openssl rand -hex 32`. Keep that file readable only by the user that runs
+the server. The store then encrypts every block and state file it writes with AES-256-GCM. The rows and the token ids
+of a file are encrypted separately, each with a new random nonce, and their tags are checked when the file is read
+back. A file that fails this check is deleted with the states that need it, the log names it once, and the turn
+prefills instead. Encrypted states are kept apart from plain ones and from those of other keys, so a server started
+with another key, or with none, does not find them, and the disk cap removes them like any other model's set. If the
+setting names a file that cannot be read, or one that holds the key in neither form, the store refuses to open and the
+error names the setting. Without the setting, the files are written exactly as before.
+
 Three routes let a client such as the Mac app ask about a conversation. Each takes the body of a chat completion
 (`messages`, `tools`, `chat_template_kwargs`), renders it as that request would be rendered, and answers on the engine's
 thread between rounds. A server started without `--prompt-cache-disk DIR` or `--learn-conversations` answers each

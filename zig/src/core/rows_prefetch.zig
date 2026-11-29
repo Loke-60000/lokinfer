@@ -140,6 +140,7 @@ pub const Prefetch = struct {
     limits: Limits,
     dir: [:0]u8,
     block: u32,
+    key: ?@import("rows_seal.zig").Key = null, // the store's, when its files are sealed
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     reads: std.ArrayList(*Read) = .empty,
@@ -389,7 +390,7 @@ pub fn make(r: *Rows, _: std.Io, limits: Limits) !*Prefetch {
     const a = write.io.allocator;
     const f = try a.create(Prefetch);
     errdefer a.destroy(f);
-    f.* = .{ .gpa = a, .io = undefined, .limits = limits, .dir = try a.dupeSentinel(u8, r.dir, 0), .block = r.keying.block };
+    f.* = .{ .gpa = a, .io = undefined, .limits = limits, .dir = try a.dupeSentinel(u8, r.dir, 0), .block = r.keying.block, .key = r.key };
     f.io = f.owned_io.io();
     r.fetch = f;
     return f;
@@ -435,7 +436,7 @@ pub fn readFiles(f: *Prefetch, rd: *Read) anyerror!void {
         if (rd.cancel.load(.acquire)) return error.Cancelled;
         var buf: [1200]u8 = undefined;
         const path = try file.path(&buf, f.dir, &chain.hex(p.name), ext(p.kind), false);
-        var o = try file.open(path, p.kind, p.name);
+        var o = try file.open(path, p.kind, p.name, f.key);
         defer o.close();
         if (o.trailer.payload != p.len or o.trailer.block != f.block or o.trailer.at != p.at) return error.RowsRead;
         const span = std.mem.alignForward(u64, p.len, file.alignment);
