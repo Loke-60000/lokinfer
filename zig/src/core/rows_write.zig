@@ -34,15 +34,20 @@ pub fn imageNoted(s: *const pc.Store, tokens: []const u32) bool {
 }
 
 pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
-    if (r.stopped) return;
+    if (!worth(r, e)) return;
+    sync.queued(r, e, starts);
+    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
+}
+
+/// Whether `e` may go to disk at all: the store is open, it holds no image, and it is not too short to pay for its write.
+pub fn worth(r: *const Rows, e: *pc.Entry) bool {
+    if (r.stopped) return false;
     if (e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) {
         if (!e.image_noted) pc.note("imprint: {d} tokens kept RAM-only (ImageConversation); image states are not written to disk", .{e.at});
         e.image_noted = true;
-        return;
+        return false;
     }
-    if (e.at < r.min_tokens) return;
-    sync.queued(r, e, starts);
-    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
+    return e.at >= r.min_tokens;
 }
 
 /// Eviction removes only a save still queued (staged work owns no entry); one that waited for room counts as skipped.
@@ -113,6 +118,7 @@ fn preserve(r: *Rows, e: *pc.Entry, borrowed: bool) void {
 }
 
 pub fn wanted(r: *const Rows, n: chain.Stem) bool {
+    if (store.behind.wanted(r, n)) return true;
     if (r.sync_writes) return sync.wanted(r, n);
     return if (r.worker) |w| w.wanted(n) else false;
 }

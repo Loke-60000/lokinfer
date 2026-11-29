@@ -9,6 +9,7 @@ pub const file = @import("rows_file.zig");
 pub const write = @import("rows_write.zig");
 pub const read = @import("rows_read.zig");
 pub const seal = @import("rows_seal.zig");
+pub const behind = @import("rows_behind.zig");
 const dirs = @import("lanes").learned_dirs;
 const Admission = @import("lanes").learned_disk.Admission;
 const Allocator = std.mem.Allocator;
@@ -134,6 +135,7 @@ pub const Rows = struct {
     failures: write.Failures = .{},
     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
     key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
+    behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
@@ -172,6 +174,7 @@ pub const Rows = struct {
     }
 
     pub fn deinit(r: *Rows) void {
+        behind.close(r);
         write.stop(r, write.nowNs());
         if (r.fetch) |f| f.destroy();
         if (r.job) |j| write.abort(r, j);
@@ -421,6 +424,7 @@ pub const Rows = struct {
     pub fn forgetAll(r: *Rows) u64 {
         write.fence(r);
         if (r.job) |j| write.abort(r, j);
+        behind.abort(r);
         for (r.queue.items) |q| r.gpa.free(q.starts);
         r.queue.clearRetainingCapacity();
         const before = r.held();

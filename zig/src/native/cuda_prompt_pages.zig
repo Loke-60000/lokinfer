@@ -72,8 +72,11 @@ pub const Adapter = struct {
         x.detach(x.target);
         x.pool.leaveReclaim(x);
         if (x.disk) |r| {
+            const deadline = rows.write.nowNs() + 30 * std.time.ns_per_s;
+            rows.behind.drain(r, deadline); // what is written behind first; the tree's states then, now
+            rows.behind.close(r);
             if (r.spill != .off) x.store.tree.spillAll();
-            rows.write.stop(r, rows.write.nowNs() + 30 * std.time.ns_per_s);
+            rows.write.stop(r, deadline);
         }
         x.store.deinit();
         if (x.disk) |r| r.deinit();
@@ -84,6 +87,8 @@ pub const Adapter = struct {
     /// the tree evicts written before its pages go, and a lookup reaching past what RAM holds read back.
     pub fn attachDisk(x: *Adapter, comptime F: type, o: rows.Options, prefill_rate: f64) !void {
         const r = try rows.Rows.open(x.gpa, .{ .ptr = x.target, .vtable = &F.share_disk.vtable }, o);
+        errdefer r.deinit();
+        if (rows.behind.fromEnv()) try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1
         r.prefill_rate = prefill_rate;
         x.disk = r;
         x.store.disk = r;
@@ -91,15 +96,63 @@ pub const Adapter = struct {
         x.store.recall = .{ .ctx = x, .call = recall };
     }
 
-    /// A state leaving the tree written to disk now, its rows read from the pages it still holds.
-    fn spill(ctx: *anyopaque, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32) void {
+    /// A state leaving the tree written to disk, its rows read from the pages it still holds: now, or (written behind,
+    /// TENSORFOLD_ROWS_ASYNC=1) between rounds while the pages and the snapshot stay held for it. True: taken.
+    fn spill(ctx: *anyopaque, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32, leaving: bool) bool {
         const x = of(ctx);
-        const r = x.disk orelse return;
+        const r = x.disk orelse return false;
+        if (leaving and r.behind != null) if (Held.make(x, tokens, at, saved, pages)) |b| {
+            rows.behind.hand(r, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release } });
+            return true;
+        };
         var state: hooks.PagedState = .{ .saved = saved, .pages = @constCast(pages) };
         var e: pc.Entry = .{ .tokens = @constCast(tokens), .at = at, .saved = &state, .bytes = 0, .born = at, .used = 0, .last = &.{} };
         rows.write.queued(r, &e, &.{});
         rows.write.evicted(r, &e); // written (or staged) before it returns: the pages may go
         rows.write.dropped(r, &e);
+        return false;
+    }
+
+    /// An evicted state the disk tier writes behind: its own copy of its tokens and page ids, a hold on each page, and
+    /// the snapshot the tree let go, until every byte is copied out.
+    const Held = struct {
+        entry: pc.Entry,
+        state: hooks.PagedState,
+
+        fn make(x: *Adapter, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32) ?*Held {
+            const b = x.gpa.create(Held) catch return null;
+            const own = x.gpa.dupe(u32, tokens) catch {
+                x.gpa.destroy(b);
+                return null;
+            };
+            const ids = x.gpa.dupe(u32, pages) catch {
+                x.gpa.free(own);
+                x.gpa.destroy(b);
+                return null;
+            };
+            for (ids) |id| x.pool.retain(id); // not free, nor anyone's to evict, until it is copied out
+            b.* = .{ .state = .{ .saved = saved, .pages = ids }, .entry = .{ .tokens = own, .at = at, .saved = undefined, .bytes = 0, .born = at, .used = 0, .last = &.{} } };
+            b.entry.saved = &b.state;
+            return b;
+        }
+
+        /// Every byte copied out (or the write given up): its pages and its snapshot go back.
+        fn release(ctx: *anyopaque, e: *pc.Entry) void {
+            const x = of(ctx);
+            const b: *Held = @fieldParentPtr("entry", e);
+            for (b.state.pages) |id| x.pool.release(id);
+            x.store.tree.family.vtable.drop(x.store.tree.family.ptr, b.state.saved);
+            x.gpa.free(b.state.pages);
+            x.gpa.free(b.entry.tokens);
+            x.gpa.destroy(b);
+        }
+    };
+
+    /// The tree evicts for `want` free pages, unless a state written behind still holds pages: those come back once it
+    /// is copied out, and evicting meanwhile would hand the writer every state the tree holds.
+    fn evicts(x: *Adapter, want: usize) bool {
+        if (x.disk) |r| if (r.behind) |b| if (b.holds()) return false;
+        return x.store.reclaim(want);
     }
 
     /// The disk state the store chooses for `prompt` past `have` (diskChoice), read into pages made free first (so
@@ -108,11 +161,13 @@ pub const Adapter = struct {
         const x = of(ctx);
         const r = x.disk orelse return null;
         rows.write.reap(r);
+        _ = rows.behind.settle(r, prompt); // a state it would read back, still being written: written first
         const best = x.store.diskChoice(.of(prompt), have) orelse return null;
         const name = r.states.items[best].name;
         const at = r.states.items[best].at;
-        if (!x.store.reclaim(at / x.store.rules.page)) return null;
+        if (!x.evicts(at / x.store.rules.page)) return null;
         const i = r.find(name) orelse return null; // the room it made spilled past the disk's cap and took it
+        if (!@import("builtin").is_test) std.log.info("prompt cache: reading {d} tokens back from disk", .{at}); // a stall shows here
         const saved = rows.read.read(r, i) catch |err| {
             if (!@import("builtin").is_test) std.log.warn("prompt cache: disk restore of {d} tokens failed ({s}); prefilling them", .{ at, @errorName(err) });
             return null;
@@ -133,11 +188,14 @@ pub const Adapter = struct {
     }
 
     fn reclaim(ctx: *anyopaque, want: usize) bool {
-        return of(ctx).store.reclaim(want);
+        return of(ctx).evicts(want);
     }
 
+    /// As `evicts`: while a state written behind holds pages, no page counts as one eviction frees.
     fn frees(ctx: *anyopaque, out: []bool) void {
-        of(ctx).store.frees(out);
+        const x = of(ctx);
+        if (x.disk) |r| if (r.behind) |b| if (b.holds()) return;
+        x.store.frees(out);
     }
 
     fn begin(ctx: *anyopaque, q: hooks.Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) anyerror!hooks.Plan {
@@ -408,6 +466,59 @@ test "TF_KV_SHARE's disk tier: a state the tree evicts is written, its pages go,
     for (adopt.items, ids) |id, old| try testing.expectEqualSlices(u8, &before[old], &f.mem[id]);
     for (adopt.items) |id| f.pool.release(id);
     p.free(plan.marks);
+    x.close();
+    try testing.expect(f.pool.idle() and f.pool.available() == 8);
+}
+
+test "TF_KV_SHARE's disk tier written behind: the eviction returns at once, its pages held and never counted free, a lookup waits for the write" {
+    const a = testing.allocator;
+    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
+    defer f.pool.deinit();
+    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    const p = f.prompts.?;
+    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
+    try rows.behind.open(x.disk.?); // TENSORFOLD_ROWS_ASYNC=1
+    const r = x.disk.?;
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*tk, i| tk.* = @intCast(1000 + i);
+    var lease: kv.Lease = .{};
+    try f.pool.promise(&lease, 2);
+    try f.pool.cover(&lease, 2, null);
+    for (lease.ids.items, 0..) |id, k| for (&f.mem[id], 0..) |*b, i| {
+        b.* = @truncate(i * 31 + k * 5 + 3);
+    };
+    const before = f.mem;
+    const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
+    var path: [2]u32 = undefined;
+    var owner: u8 = 0;
+    try testing.expectEqual(@as(usize, 2), p.keep(.of(&prompt), 512, &owner, lease.ids.items, &path));
+    f.pool.finish(&lease);
+    try testing.expectEqual(@as(usize, 2), f.pool.reclaimable());
+    // evicted: handed to the writer, nothing written yet, its pages held for it and no page counted as eviction's
+    try testing.expect(x.store.tree.evictLeaf());
+    try testing.expectEqual(@as(usize, 0), r.states.items.len);
+    try testing.expectEqual(@as(usize, 6), f.pool.available());
+    try testing.expectEqual(@as(usize, 0), f.pool.reclaimable());
+    try testing.expect(!f.pool.fits(7));
+    var later: kv.Lease = .{};
+    try testing.expectError(error.LaneMemory, f.pool.promise(&later, 7)); // refused, as fits said: it waits
+    // a lookup of the same conversation waits for the write, then reads it back into pages it holds
+    var adopt: std.ArrayList(u32) = .empty;
+    defer adopt.deinit(a);
+    const plan = try p.begin(.of(&prompt), 520, &.{}, &owner, &adopt);
+    try testing.expectEqual(@as(usize, 1), r.states.items.len);
+    try testing.expectEqual(@as(u32, 512), plan.from);
+    for (adopt.items, ids) |id, old| try testing.expectEqualSlices(u8, &before[old], &f.mem[id]);
+    for (adopt.items) |id| f.pool.release(id);
+    p.free(plan.marks);
+    try testing.expect(!r.behind.?.busy());
+    // a second eviction left in flight: closing writes it, then gives every page back
+    try testing.expect(x.store.tree.evictLeaf());
+    try testing.expect(r.behind.?.busy());
     x.close();
     try testing.expect(f.pool.idle() and f.pool.available() == 8);
 }

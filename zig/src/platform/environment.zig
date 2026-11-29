@@ -109,6 +109,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TENSORFOLD_ROWS_RETURNING", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+    .{ .name = "TENSORFOLD_ROWS_ASYNC", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to a file holding a 256-bit key: 32 raw bytes or 64 hex digits" },
     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },

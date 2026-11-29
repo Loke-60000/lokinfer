@@ -106,6 +106,8 @@ pub const valid = [_]Case{
     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "0", .n = 0 },
     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "1", .n = 1 },
     .{ .name = "TENSORFOLD_ROWS_RETURNING", .raw = "1", .n = 1 },
+    .{ .name = "TENSORFOLD_ROWS_ASYNC", .raw = "0", .n = 0 },
+    .{ .name = "TENSORFOLD_ROWS_ASYNC", .raw = "1", .n = 1 },
     .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .raw = "/etc/tensorfold/rows.key", .n = 0 },
     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },

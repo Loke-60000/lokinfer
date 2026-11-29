@@ -38,6 +38,7 @@ pub fn answer(h: *LaneHost) void {
     if (h.cache) |store| if (store.disk) |r| {
         if (!r.sync_writes) _ = rows.write.step(r);
     };
+    if (behind(h)) |r| _ = rows.behind.pump(r); // pieces of an evicted state copied out between rounds
     h.lock();
     const list = h.disk.take(h.gpa);
     // a flush waits for the requests in flight to end; admit.pick and the planner hold new ones meanwhile
@@ -79,8 +80,21 @@ pub fn step(h: *LaneHost) void {
     _ = rows.write.step(h.cache.?.disk.?);
 }
 
+/// TF_KV_SHARE's disk tier when it writes evicted states behind (TENSORFOLD_ROWS_ASYNC=1).
+fn behind(h: *const LaneHost) ?*rows.Rows {
+    const s = h.shared orelse return null;
+    const r = s.disk orelse return null;
+    return if (r.behind != null) r else null;
+}
+
 /// The engine loop's idle turn (under the lock): when `ready`, the lock let go and one block written; true if so.
+/// A state written behind goes first, whatever waits: a request may wait for the pages it gives back.
 pub fn idle(h: *LaneHost) bool {
+    if (behind(h)) |r| if (r.behind.?.busy()) {
+        h.unlock();
+        if (!rows.behind.pump(r)) rows.write.io.nap();
+        return true;
+    };
     if (!ready(h)) return false;
     h.unlock();
     step(h);

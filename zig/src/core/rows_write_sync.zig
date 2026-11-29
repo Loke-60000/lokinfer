@@ -11,7 +11,7 @@ const Name = chain.Name;
 const Span = @import("cache_modes.zig").Span;
 
 /// A state's own file goes out in pieces of this many bytes, so a request waits for one piece at most.
-const piece: u64 = 16 << 20;
+pub const piece: u64 = 16 << 20;
 
 /// One whole block a state names: its name, group (window), index and file bytes.
 pub const Want = struct { name: Name, window: u32, k: u32, bytes: u64 };
@@ -176,7 +176,7 @@ pub fn prepare(r: *Rows, q: Queued) !?*Job {
 }
 
 /// The job's new bytes checked against today's budget, the cap (evicting by value) and the free-disk floor.
-fn admit(r: *Rows, j: *Job) !void {
+pub fn admit(r: *Rows, j: *Job) !void {
     const e = j.entry;
     for (j.wants) |w| if (!r.blocks.contains(chain.stem(w.name))) {
         j.bytes += w.bytes;
@@ -277,11 +277,16 @@ fn end(r: *Rows, j: *Job, disk_ok: bool) void {
 }
 
 fn finishJob(r: *Rows, j: *Job, ok: bool) void {
+    r.job = null;
+    discard(r, j, ok);
+}
+
+/// A job's reservation back (`ok` false backs the free-disk floor's admission off) and its memory freed.
+pub fn discard(r: *Rows, j: *Job, ok: bool) void {
     if (j.reserved) r.admission.finish(r.dir, j.bytes, ok);
     r.gpa.free(j.starts);
     r.gpa.free(j.parts);
     r.gpa.free(j.wants);
     r.gpa.free(j.own);
-    r.job = null;
     r.gpa.destroy(j);
 }

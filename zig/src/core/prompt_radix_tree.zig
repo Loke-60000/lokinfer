@@ -120,9 +120,11 @@ pub const Hit = struct {
 };
 
 /// TF_KV_SHARE's disk tier: a state written before it goes (its tokens and `ahead` more, its pages in token order).
+/// `leaving`: the tree drops the state next, so the spill may take its snapshot and write it behind (true: taken, the
+/// tree must not drop it); else the state stays (a closing server's) and is written now.
 pub const Spill = struct {
     ctx: *anyopaque,
-    call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32) void,
+    call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32, leaving: bool) bool,
 };
 
 pub const Node = struct {
@@ -442,9 +444,9 @@ pub const Tree = struct {
 
     /// Frees the state at `n` (written to disk first with a spill), and the nodes below nothing keeps.
     pub fn evict(t: *Tree, n: *Node) void {
-        const e = n.entry orelse return;
+        var e = n.entry orelse return;
         std.debug.assert(n.pins == 0); // a keep or a restore in progress
-        t.spillOne(n);
+        if (t.spillOne(n, true)) e.saved = null; // the disk tier's now: it drops the snapshot once written
         n.entry = null; // out of the tree before its pages go: a release's notice may walk the tree (`frees`)
         t.dropEntry(e);
         t.snaps -= 1;
@@ -472,21 +474,22 @@ pub const Tree = struct {
     }
 
     fn spillBelow(t: *Tree, n: *Node) void {
-        if (n.entry != null) t.spillOne(n);
+        if (n.entry != null) _ = t.spillOne(n, false);
         for (n.kids.items) |k| t.spillBelow(k);
     }
 
     /// The state at `n` to the spill with its tokens and pages from the root; no memory for them: it is not written.
     /// Only a legacy snapshot of text in the default Ns over one page id a page goes (a disk state matches by tokens).
-    fn spillOne(t: *Tree, n: *Node) void {
-        const s = t.spill orelse return;
-        const e = n.entry orelse return;
-        const saved = e.saved orelse return;
-        if (t.per != 1 or e.parts.len != 0 or n.images.len != 0 or !std.meta.eql(n.ns, Ns{})) return;
+    /// Whether the spill took its snapshot (`leaving` only).
+    fn spillOne(t: *Tree, n: *Node, leaving: bool) bool {
+        const s = t.spill orelse return false;
+        const e = n.entry orelse return false;
+        const saved = e.saved orelse return false;
+        if (t.per != 1 or e.parts.len != 0 or n.images.len != 0 or !std.meta.eql(n.ns, Ns{})) return false;
         const np = n.end / t.page;
-        const tokens = t.gpa.alloc(u32, n.end + t.ahead) catch return;
+        const tokens = t.gpa.alloc(u32, n.end + t.ahead) catch return false;
         defer t.gpa.free(tokens);
-        const pages = t.gpa.alloc(u32, np) catch return;
+        const pages = t.gpa.alloc(u32, np) catch return false;
         defer t.gpa.free(pages);
         var w: ?*Node = n;
         while (w) |x| : (w = x.parent) if (x.parent) |p| {
@@ -497,9 +500,9 @@ pub const Tree = struct {
         if (t.returning_only and !(e.returning or e.hit or e.shared)) {
             t.gone.add(tokens[0..n.end]);
             t.unwritten += 1;
-            return;
+            return false;
         }
-        s.call(s.ctx, tokens, n.end, saved, pages);
+        return s.call(s.ctx, tokens, n.end, saved, pages, leaving);
     }
 
     /// Removes `start` and its parents while they hold no state and have nothing below them.

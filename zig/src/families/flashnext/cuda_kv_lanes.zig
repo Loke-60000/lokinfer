@@ -246,10 +246,12 @@ pub const Pool = struct {
     pub fn open(p: *Pool, cap: usize) !prompt.Seq {
         const x, const n = try p.idleLane(cap);
         const k = p.layout.runPages();
+        const t0 = now();
         try p.pool.promise(&x.lease, n + k);
         errdefer p.pool.finish(&x.lease);
         // the run first: pages fill from the bottom, runs from the top; a fragmented pool waits (LaneMemory)
         const run = p.pool.claimRun(&x.lease, k) orelse return error.LaneMemory;
+        reclaimed(t0, n, k);
         errdefer p.pool.releaseRun(run, k);
         errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
         var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
@@ -264,9 +266,11 @@ pub const Pool = struct {
     pub fn openRun(p: *Pool, cap: usize) !prompt.Seq {
         const x, _ = try p.idleLane(cap);
         const k = p.layout.runPages();
+        const t0 = now();
         try p.pool.promise(&x.lease, k);
         errdefer p.pool.finish(&x.lease);
         const run = p.pool.claimRun(&x.lease, k) orelse return error.LaneMemory;
+        reclaimed(t0, 0, k);
         errdefer p.pool.releaseRun(run, k);
         errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
         try p.ready(x, run, cap);
@@ -418,6 +422,20 @@ pub const Pool = struct {
         }
     };
 };
+
+fn now() i128 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+}
+
+/// A lane open's promise and run claim, the shared store's evictions among them, past 20 ms: one line once it returns,
+/// so a stall in an eviction's disk write shows where it was.
+fn reclaimed(t0: i128, n: usize, k: usize) void {
+    const ms = @divTrunc(now() - t0, std.time.ns_per_ms);
+    if (ms < 20 or @import("builtin").is_test) return;
+    std.log.info("flashnext: a lane open took {d} ms for {d} pages and a run of {d}, the shared store's evictions among them", .{ ms, n, k });
+}
 
 test "TF_FLASHNEXT_KV_PAGES: unset, empty or whitespace-only text reads as no pages; every valid size unchanged" {
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;

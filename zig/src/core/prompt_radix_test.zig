@@ -617,9 +617,10 @@ test "returning_only: an evicted state is written once its conversation came bac
     s.limit(.{ .pages = 40, .snaps = 1 }); // one state at a time: each keep evicts the last
     const Written = struct {
         ats: std.ArrayList(u32) = .empty,
-        fn call(ctx: *anyopaque, _: []const u32, at: u32, _: Saved, _: []const u32) void {
+        fn call(ctx: *anyopaque, _: []const u32, at: u32, _: Saved, _: []const u32, _: bool) bool {
             const w: *@This() = @ptrCast(@alignCast(ctx));
             w.ats.append(std.testing.allocator, at) catch unreachable;
+            return false;
         }
     };
     var written: Written = .{};
