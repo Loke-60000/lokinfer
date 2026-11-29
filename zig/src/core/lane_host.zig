@@ -129,6 +129,7 @@ pub const LaneHost = struct {
         errdefer lane_trace.drop(&h.trace);
         if (h.rounds != null and !h.core.backend.pieces()) return error.PiecesUnsupported; // a drafter wrapper runs whole prompts
         h.thread = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, run, .{h});
+        preempt.report(h);
     }
 
     /// Stops admitting, cancels what is left and joins the engine thread (after `halt`: the thread is gone already).

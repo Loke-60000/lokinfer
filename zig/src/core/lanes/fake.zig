@@ -103,6 +103,7 @@ pub const Fake = struct {
     busy_parks: usize = 0, // after each park, park_busy answers true this many times, as a copy out still going does
     busy_left: usize = 0,
     busy_asked: usize = 0, // park_busy calls that answered true
+    park_problem: ?[]const u8 = null, // what `parking`'s park_problem answers (null: parks can work)
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -127,7 +128,7 @@ pub const Fake = struct {
 
     /// The target whose streams may park on its fake disk and come back (TENSORFOLD_PREEMPT_TURN).
     pub fn parking(x: *Fake) be.Backend {
-        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park, .unpark = unpark, .park_busy = parkBusy }, .chunk_invariant = true };
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park, .unpark = unpark, .park_busy = parkBusy, .park_problem = parkProblem }, .chunk_invariant = true };
     }
 
     /// The same target taking several prompts in one pass (`prefill_many`).
@@ -594,6 +595,11 @@ fn park(ptr: *anyopaque, s: *Stream) anyerror!void {
     var kv = x.lanes.fetchRemove(s).?;
     Fake.freeLane(x.gpa, &kv.value);
     if (x.reserve) |res| res.give(res.ctx, s);
+}
+
+fn parkProblem(ptr: *anyopaque) ?[]const u8 {
+    const x: *Fake = @ptrCast(@alignCast(ptr));
+    return x.park_problem;
 }
 
 fn parkBusy(ptr: *anyopaque) bool {

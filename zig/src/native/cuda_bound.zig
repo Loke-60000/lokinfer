@@ -159,6 +159,31 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
                 x.inner.vtable.release(x.inner.ptr, s);
             }
         }.f,
+        // TENSORFOLD_PREEMPT_TURN: left out, the lane host saw a backend that cannot park and took no turns
+        .park = if (v.park != null) struct {
+            fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
+                const x = H.bind(p);
+                return x.inner.vtable.park.?(x.inner.ptr, s);
+            }
+        }.f else null,
+        .unpark = if (v.unpark != null) struct {
+            fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
+                const x = H.bind(p);
+                return x.inner.vtable.unpark.?(x.inner.ptr, s);
+            }
+        }.f else null,
+        .park_busy = if (v.park_busy != null) struct {
+            fn f(p: *anyopaque) bool {
+                const x = H.bind(p);
+                return x.inner.vtable.park_busy.?(x.inner.ptr);
+            }
+        }.f else null,
+        .park_problem = if (v.park_problem != null) struct {
+            fn f(p: *anyopaque) ?[]const u8 {
+                const x = H.bind(p);
+                return x.inner.vtable.park_problem.?(x.inner.ptr);
+            }
+        }.f else null,
     };
 }
 
@@ -179,7 +204,7 @@ test "every entry the family's backend gives is forwarded, and none it leaves ou
     readout.readout_finish = struct {
         fn f(_: *anyopaque, _: *lanes.Stream, _: []u16) anyerror!void {}
     }.f;
-    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
+    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), fake.parking(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
         const w = vtable(H, b.vtable.*);
         const info = @typeInfo(be.Backend.VTable).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {

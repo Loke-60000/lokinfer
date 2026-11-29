@@ -72,7 +72,13 @@ const Pool = struct {
 };
 
 /// `turn` 0: off. `pool`: rows the fake pool holds (null: lanes alone bound the streams).
-const Options = struct { lanes: u32 = 1, turn: u32 = 0, drafted: bool = false, pool: ?usize = null, busy: usize = 0 };
+/// `ledger`: a byte ledger of this many rows prices each request (prompt plus reply rows), as Info.ledger does.
+const Options = struct { lanes: u32 = 1, turn: u32 = 0, drafted: bool = false, pool: ?usize = null, busy: usize = 0, ledger: ?u64 = null, problem: ?[]const u8 = null };
+
+/// A byte ledger's price of a request: one byte a row of its prompt and reply.
+fn priceRows(_: *anyopaque, p: u32, most: u32) u64 {
+    return @as(u64, p) + most;
+}
 
 const Rig = struct {
     cfg: lanes.Config,
@@ -90,11 +96,11 @@ const Rig = struct {
             try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true }, 16, 15)
         else
             try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
-        r.target = .{ .gpa = gpa, .busy_parks = o.busy };
+        r.target = .{ .gpa = gpa, .busy_parks = o.busy, .park_problem = o.problem };
         r.clock = .{};
         r.stopped = false;
         r.core = lanes.Engine.init(gpa, &r.cfg, r.target.parking(), r.clock.clock());
-        r.host = LaneHost.init(gpa, io, &r.core, .{ .lanes = o.lanes });
+        r.host = LaneHost.init(gpa, io, &r.core, .{ .lanes = o.lanes, .ledger = if (o.ledger) |total| .{ .ctx = r, .total = total, .cost = priceRows } else null });
         r.host.turns = .{ .turn = o.turn };
         if (o.pool) |rows| {
             r.pool = .{ .free = rows };
@@ -142,21 +148,24 @@ fn reference(p: []const u32, most: u32, drafted: bool) !std.ArrayList(u32) {
 const n = 6;
 const max = 240;
 
-/// `n` requests at once on `rig`, made with `o`: each reply checked against its reference; the readers for more checks.
-fn crowd(rig: *Rig, o: Options, readers: *[n]Reader) !void {
-    var prompts: [n][8]u32 = undefined;
-    var requests: [n]Request = undefined;
-    var refs: [n]std.ArrayList(u32) = undefined;
-    for (0..n) |i| {
-        prompts[i] = prompt(i);
-        refs[i] = try reference(&prompts[i], max, o.drafted);
-        requests[i] = .{ .prompt = &prompts[i], .max_tokens = max, .drafts = o.drafted };
+/// As many requests as `readers` at once on `rig`, made with `o`: each reply checked against its reference.
+fn crowd(rig: *Rig, o: Options, readers: []Reader) !void {
+    const prompts = try gpa.alloc([8]u32, readers.len);
+    defer gpa.free(prompts);
+    const requests = try gpa.alloc(Request, readers.len);
+    defer gpa.free(requests);
+    const refs = try gpa.alloc(std.ArrayList(u32), readers.len);
+    defer gpa.free(refs);
+    for (prompts, requests, refs, 0..) |*p, *q, *x, i| {
+        p.* = prompt(i);
+        x.* = try reference(p, max, o.drafted);
+        q.* = .{ .prompt = p, .max_tokens = max, .drafts = o.drafted };
     }
-    defer for (&refs) |*x| x.deinit(gpa);
+    defer for (refs) |*x| x.deinit(gpa);
     try rig.init(o);
     errdefer rig.deinit();
     const e = rig.host.engine();
-    for (0..n) |i| try e.submit(@intCast(i + 1), &requests[i], .{ .ctx = &readers[i], .event = Reader.event });
+    for (requests, readers, 1..) |*q, *r, id| try e.submit(@intCast(id), q, .{ .ctx = r, .event = Reader.event });
     for (readers) |*r| try std.testing.expectEqual(Reason.length, r.wait());
     rig.stop(); // the host is done with the streams: the fake's counts are settled
     for (readers, refs) |*r, x| try std.testing.expectEqualSlices(u32, x.items, r.tokens.items);
@@ -348,4 +357,34 @@ test "turns: while a park's memory is still being copied out, no other stream pa
     defer rig.deinit();
     try std.testing.expect(rig.target.busy_asked > 0); // the scheduler asked and waited
     try std.testing.expect(rig.turns().parks >= n);
+}
+
+test "turns: the Spark's shape, 30 requests on 15 lanes with the pool the limit, all finish exact and many park" {
+    var readers: [30]Reader = @splat(.{});
+    defer for (&readers) |*r| r.tokens.deinit(gpa);
+    var rig: Rig = undefined;
+    try crowd(&rig, .{ .lanes = 15, .turn = 24, .pool = 10 * (8 + max) }, &readers);
+    defer rig.deinit();
+    try std.testing.expect(rig.turns().parks >= 20);
+    try std.testing.expectEqual(@as(usize, 10 * (8 + max)), rig.pool.free);
+}
+
+test "turns: with a byte ledger pricing the streams a park gives its lease back and a return promises it again" {
+    var readers: [30]Reader = @splat(.{});
+    defer for (&readers) |*r| r.tokens.deinit(gpa);
+    var rig: Rig = undefined;
+    try crowd(&rig, .{ .lanes = 15, .turn = 24, .ledger = 10 * (8 + max) }, &readers);
+    defer rig.deinit();
+    try std.testing.expect(rig.turns().parks >= 20);
+    try std.testing.expectEqual(@as(u64, 0), rig.host.kv.?.promised); // every lease back, none promised twice
+}
+
+test "turns: a backend whose load cannot park (no disk tier) takes no turns, and says why" {
+    var readers: [n]Reader = @splat(.{});
+    defer freeReaders(&readers);
+    var rig: Rig = undefined;
+    try crowd(&rig, .{ .lanes = 2, .turn = 24, .problem = "no disk tier" }, &readers);
+    defer rig.deinit();
+    try std.testing.expectEqual(@as(u64, 0), rig.turns().parks);
+    try std.testing.expectEqualStrings("no disk tier", @import("lane_host_preempt.zig").problem(&rig.host).?);
 }

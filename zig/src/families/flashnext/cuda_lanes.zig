@@ -268,6 +268,7 @@ pub fn Namespace(comptime Tri: type) type {
                     .park = parks.park,
                     .unpark = parks.unpark,
                     .park_busy = parks.busy,
+                    .park_problem = parks.problem,
                 };
                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };

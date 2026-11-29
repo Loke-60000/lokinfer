@@ -33,13 +33,30 @@ pub const Swap = struct {
 // ponytail: a fixed back-off; read the backend's free space and budget instead if refusals come in bursts
 const retry_ns: i96 = 10 * std.time.ns_per_s;
 
-/// Whether the host takes turns: the setting is on, the backend can park, and no byte ledger prices the streams.
-// ponytail: a priced ledger keeps a parked job's lease, so a park frees nothing there; release and promise again if a
-// priced family wants turns
+/// Whether the host takes turns: the setting is on and nothing turns parks off (`problem`).
 pub fn on(h: *const LaneHost) bool {
-    const vt = h.core.backend.vtable;
-    return h.turns.turn > 0 and vt.park != null and vt.unpark != null and !ledger.priced(h);
+    return h.turns.turn > 0 and problem(h) == null;
 }
+
+/// Why parks cannot work on this host, in words: a backend without park, or one whose load lacks what a park
+/// writes into (its own words); null: they can. A byte ledger is no reason: a park gives its lease back.
+pub fn problem(h: *const LaneHost) ?[]const u8 {
+    const b = h.core.backend;
+    if (b.vtable.park == null or b.vtable.unpark == null) return "the backend cannot park a stream";
+    if (b.vtable.park_problem) |f| if (f(b.ptr)) |why| return why;
+    return null;
+}
+
+/// At start, with the setting given: one line saying whether turns are on, and what turns them off if not.
+pub fn report(h: *const LaneHost) void {
+    if (h.turns.turn == 0 or @import("builtin").is_test) return;
+    if (problem(h)) |why| {
+        std.log.warn("turns: off although TENSORFOLD_PREEMPT_TURN={d}: {s}", .{ h.turns.turn, why });
+    } else std.log.info("turns: on: a decoding stream parks on disk after {d} tokens when a request waits for a lane or pool room", .{h.turns.turn});
+}
+
+/// Parks and returns each logged at info level, the first this many of each.
+const logged = 8;
 
 /// Admitted jobs holding a lane: parked ones hold none.
 pub fn running(h: *const LaneHost) usize {
@@ -168,14 +185,33 @@ fn park(h: *LaneHost, job: *Job, now: i96) void {
     h.turns.parks += 1;
     h.load.parked += 1;
     h.memory_lanes = null; // its lane freed: the next admission asks the backend for memory again
+    ledger.release(h, job); // its bytes go back with its lane; it promises them again to come back
+    const n = h.turns.parks;
+    const parked = h.turns.parked;
     h.unlock();
+    if (n <= logged) std.log.info("turns: request {d} parked after {d} tokens ({d} parked now){s}", .{ job.seq, job.stream.emitted().len, parked, tail(n) });
+}
+
+fn tail(n: u64) []const u8 {
+    return if (n == logged) "; later ones are counted in requests_parked_total" else "";
 }
 
 /// Back from disk into a lane and the rounds; false when it stays parked (no room yet, its read not in).
 fn unpark(h: *LaneHost, job: *Job) bool {
     const b = h.core.backend;
+    if (ledger.priced(h)) { // its bytes first, as a queued request promises them when it is taken
+        h.lock();
+        const promised = ledger.promise(h, job);
+        h.unlock();
+        if (!promised) return false;
+    }
     b.vtable.unpark.?(b.ptr, &job.stream) catch |e| switch (e) {
-        error.LaneMemory, error.Pending => return false,
+        error.LaneMemory, error.Pending => {
+            h.lock();
+            ledger.release(h, job);
+            h.unlock();
+            return false;
+        },
         else => {
             std.log.warn("preemption: a parked stream could not come back ({s}): its request fails", .{@errorName(e)});
             return h.drop(job, "the request's parked state could not be read back");
@@ -187,7 +223,9 @@ fn unpark(h: *LaneHost, job: *Job) bool {
     job.swap = .{ .since = now, .from = job.stream.emitted().len };
     h.turns.parked -= 1;
     h.turns.unparks += 1;
+    const n = h.turns.unparks;
     h.unlock();
+    if (n <= logged) std.log.info("turns: request {d} came back at {d} tokens{s}", .{ job.seq, job.stream.emitted().len, if (n == logged) "; later returns are not logged" else "" });
     return true;
 }
 

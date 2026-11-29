@@ -192,6 +192,8 @@ pub const Backend = struct {
         unpark: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Whether a park still holds memory while its caches are copied out: it comes back soon, so no other park.
         park_busy: ?*const fn (ptr: *anyopaque) bool = null,
+        /// Why a park cannot work in this load (a store, disk tier or writer it needs is off), in words; null: it can.
+        park_problem: ?*const fn (ptr: *anyopaque) ?[]const u8 = null,
         /// A prompt in pieces between rounds (`Rounds`) instead of `prefill`: begin, pieces, finish; null: whole only.
         begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
         piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,

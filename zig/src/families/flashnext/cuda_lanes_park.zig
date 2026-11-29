@@ -109,6 +109,14 @@ pub fn Park(comptime N: type) type {
             _ = self.parked.remove(s);
         }
 
+        /// Why a park cannot work in this load, in words; null: it can.
+        pub fn problem(ptr: *anyopaque) ?[]const u8 {
+            const self = of(ptr);
+            if (self.ranks != null) return "two ranks: a parked lane's record holds one rank's caches only";
+            const pr = store(self) catch return "TF_KV_SHARE is off: a park writes the shared prompt store's record";
+            return if (pr.vtable.park_problem) |f| f(pr.ctx) else null;
+        }
+
         /// Whether a park's pages are still held while it is copied out.
         pub fn busy(ptr: *anyopaque) bool {
             const pr = store(of(ptr)) catch return false;

@@ -260,6 +260,13 @@ pub const Adapter = struct {
         rows.park.drop(r, serial);
     }
 
+    fn parkProblem(ctx: *anyopaque) ?[]const u8 {
+        const r = of(ctx).disk orelse return "no disk tier (--spill-gib or --learn-conversations)";
+        if (r.behind == null) return "the disk tier writes synchronously (set TENSORFOLD_ROWS_ASYNC=1)";
+        if (r.park_daily == 0) return "TENSORFOLD_PREEMPT_DAILY_GIB is 0";
+        return null;
+    }
+
     fn parking(ctx: *anyopaque) bool {
         const r = of(ctx).disk orelse return false;
         return if (r.behind) |b| b.holds() else false;
@@ -273,7 +280,7 @@ pub const Adapter = struct {
         of(ctx).gpa.free(marks);
     }
 
-    const vtable: hooks.Prompts.VTable = .{ .begin = begin, .keep = keep, .report = report, .free = free, .park = park, .unpark = unpark, .drop_park = dropPark, .parking = parking };
+    const vtable: hooks.Prompts.VTable = .{ .begin = begin, .keep = keep, .report = report, .free = free, .park = park, .unpark = unpark, .drop_park = dropPark, .parking = parking, .park_problem = parkProblem };
 };
 
 const testing = std.testing;

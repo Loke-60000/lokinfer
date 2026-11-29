@@ -54,6 +54,8 @@ pub const Prompts = struct {
         drop_park: ?*const fn (ctx: *anyopaque, serial: u64) void = null,
         /// Whether a park's pages are still held while it is copied out: they come back soon, so no other park goes.
         parking: ?*const fn (ctx: *anyopaque) bool = null,
+        /// Why a park cannot be written in this load, in words (no disk tier, no writer thread); null: it can.
+        park_problem: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
     };
 
     /// A parked stream's state as the store writes it: the tokens it is named by (its position plus the lookahead),
