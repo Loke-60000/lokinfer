@@ -489,7 +489,11 @@ fn publish(r: *Rows, c: *Current, bytes: u64) !void {
 }
 
 fn finish(r: *Rows, b: *Behind, c: *Current) void {
-    if (c.failure) |err| if (c.job.park) |serial| park.failed(r, serial, err);
+    if (c.failure) |err| if (c.job.park) |serial| {
+        park.failed(r, serial, err);
+        // dropped after its last piece reached the writer: the file may be whole on disk, and no record names it now
+        rows_store.unlinkName(r.dir, c.job.name, ".st");
+    };
     if (c.failure) |err| if (err != error.Cancelled) {
         r.counts.failed += 1;
         pc.note("imprint: writing {d} evicted tokens failed ({s}); they are not on disk", .{ c.at, @errorName(err) });

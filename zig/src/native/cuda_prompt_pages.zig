@@ -238,7 +238,8 @@ pub const Adapter = struct {
             Held.release(x, &b.entry);
             return err;
         };
-        rows.park.hand(r, p.serial, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release } }) catch |err| {
+        // its pages count as coming back once copied out, as an evicted state's do (the writer's one count of them)
+        rows.park.hand(r, p.serial, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release }, .pages = b.state.pages }) catch |err| {
             Held.release(x, &b.entry);
             return err;
         };
@@ -602,6 +603,7 @@ test "TENSORFOLD_PREEMPT_TURN: a park record holds the stream's pages until copi
     try testing.expectEqual(@as(usize, 6), f.pool.available());
     try testing.expectEqual(@as(usize, 0), f.pool.reclaimable());
     try testing.expect(p.vtable.parking.?(p.ctx));
+    try testing.expectEqual(@as(usize, 2), r.behind.?.coming(x.store.tree.pages)); // they come back without a request ending
     try testing.expectError(error.Pending, p.vtable.unpark.?(p.ctx, 1));
     while (rows.park.phase(r, 1).? == .writing) if (!rows.behind.pump(r)) rows.write.io.nap();
     try testing.expectEqual(rows.park.Phase.ready, rows.park.phase(r, 1).?);

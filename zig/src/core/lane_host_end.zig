@@ -184,7 +184,7 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
         break;
     };
     @import("lane_host_ledger.zig").release(h, job); // it promises again when it is next taken
-    const others = h.admitted.items.len;
+    const others = @import("lane_host_preempt.zig").running(h); // a parked job holds no memory that could come back
     // with nothing else running no memory comes back (it would wait forever), unless a state written behind still
     // holds pages: they come back once it is copied out
     const writing = @import("lane_host_rows.zig").writing(h);
@@ -195,7 +195,7 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
     load.ended(job); // before the teardown: this attempt's time leaves with it
     if (waits) {
         h.load.requeued += 1;
-        if (!always and others > 0) h.memory_lanes = @import("lane_host_preempt.zig").running(h); // under the lock: a publish reads it
+        if (!always and others > 0) h.memory_lanes = others; // under the lock: a publish reads it
     } else if (others == 0) h.load.failures[@backingInt(load.Failure.lane_memory_alone)] += 1;
     h.unlock();
     if (!waits) {
