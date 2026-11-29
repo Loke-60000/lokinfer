@@ -79,7 +79,10 @@ jobs:
         run: npm run typecheck
       - name: Check patch whitespace
         run: |
-          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+          # a merge is checked against the branch it brings in (its second parent), so only its own changes count
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            git diff --check HEAD^2 HEAD
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
             git diff --check HEAD^ HEAD
           else
             git show --format= --check HEAD
@@ -116,7 +119,10 @@ jobs:
         run: npm run typecheck
       - name: Check patch whitespace
         run: |
-          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+          # a merge is checked against the branch it brings in (its second parent), so only its own changes count
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            git diff --check HEAD^2 HEAD
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
             git diff --check HEAD^ HEAD
           else
             git show --format= --check HEAD
