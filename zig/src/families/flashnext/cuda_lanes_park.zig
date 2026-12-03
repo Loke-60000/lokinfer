@@ -79,6 +79,7 @@ pub fn Park(comptime N: type) type {
             const l = gop.value_ptr;
             l.seq.untaught = s.untaught;
             l.seq.identity = s.identity;
+            l.seq.ultrafast = s.ultrafast;
             errdefer {
                 N.dropLane(self, l);
                 self.lanes.removeByPtr(gop.key_ptr);
@@ -86,6 +87,7 @@ pub fn Park(comptime N: type) type {
             if (drafting) {
                 l.draft = try pool.draft(&l.seq, cap);
                 l.draft.?.label = s.id;
+                l.draft.?.ultrafast = s.ultrafast;
             }
             const taken = adopt;
             adopt = &.{}; // cover holds them now, and gives them back itself on a failure

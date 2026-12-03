@@ -30,9 +30,19 @@ pub fn rule(self: anytype, width: usize) Rule {
     return .{ .greedy = greedy, .greedy_stop = stop };
 }
 
-/// A chain's stop rule: a greedy stream's from the round, a sampled stream's always the engine's.
-pub fn stopFor(self: anytype, r: Rule, sm: ?mtp.Sampling) f64 {
+/// A chain's stop rule: an ultrafast stream's own, else a greedy stream's from the round and a sampled stream's the
+/// engine's.
+pub fn stopFor(self: anytype, r: Rule, sm: ?mtp.Sampling, ultrafast: bool) f64 {
+    if (ultrafast) return self.ultra.confidence;
     return if (mtp.isSampled(sm)) self.confidence else r.greedy_stop;
+}
+
+/// A chain's most drafts: an ultrafast stream's own (cut like the others' when a wide round cuts greedy chains), else
+/// the round's.
+pub fn depthOf(self: anytype, r: Rule, sm: ?mtp.Sampling, ultrafast: bool) usize {
+    if (!ultrafast) return mtp.depthFor(sm, self.depth, r.greedy);
+    if (mtp.isSampled(sm) or r.greedy == self.depth_greedy) return self.ultra.drafts;
+    return @min(self.ultra.drafts, r.greedy);
 }
 
 /// TF_FLASHNEXT_GREEDY_WIDE: the round width (streams drafting together) up to which greedy chains keep their depth.
@@ -70,7 +80,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
         }
         if (r.position != l.seq.fed + 1) return error.PositionMismatch;
         const room = l.seq.cap - l.seq.fed - 1;
-        counts[n] = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rl.greedy)), room);
+        counts[n] = @min(@min(r.depth, depthOf(self, rl, r.stream.sampling, l.seq.ultrafast)), room);
         if (r.rows) |path| {
             nexts[n] = r.follow[0..path.len];
             rows[n] = d.streams.ptr;
@@ -82,7 +92,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
         ds[n] = d;
         positions[n] = r.position;
         sms[n] = r.stream.sampling;
-        stops[n] = stopFor(self, rl, r.stream.sampling);
+        stops[n] = stopFor(self, rl, r.stream.sampling, l.seq.ultrafast);
         outs[n] = &l.chain;
         which[n] = ri;
         n += 1;

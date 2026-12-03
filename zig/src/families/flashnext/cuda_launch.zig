@@ -466,6 +466,12 @@ pub const Tri = struct {
         }, &.{ ci("NE", 512), ci("NL", 513), ci("TOPK", 10), ci("SLOTS", 11), ci("BLOCK", 1024), ci("SLOTP", 16) });
     }
 
+    /// After topkMany: the ultrafast rows `fast` marks take their experts from a shared set (native glue only; without
+    /// it every row keeps topkMany's exact picks).
+    pub fn topkBudgetMany(t: Tri, logits: u64, pick: u64, wts: u64, rows: usize, slots: usize, fast: u64, keep: usize, budget: usize, parseval: bool) !void {
+        if (t.glue("_topk_rows")) |g| return g.topkBudgetMany(t.s, logits, pick, wts, rows, slots, fast, keep, budget, parseval);
+    }
+
     /// moe.router over `rows` rows at the one-row tiles (BM 16, BLOCK_E 32, BK 256), each row keeping its own bits.
     pub fn routerMany(t: Tri, x: u64, w: u64, out: u64, x_stride: usize, rows: usize) !void {
         if (t.glue("_router")) |g| return g.routerMany(t.s, x, w, out, x_stride, rows);

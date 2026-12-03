@@ -201,6 +201,8 @@ pub fn Namespace(comptime Tri: type) type {
             depth: usize = mtp.default_depth,
             depth_greedy: usize = mtp.default_depth_greedy,
             confidence: f64 = mtp.default_confidence,
+            /// Ultrafast streams' chains and acceptance (TF_FLASHNEXT_ULTRAFAST_*).
+            ultra: @import("cuda_ultrafast.zig").Settings = .{},
             /// A captured Triton set (TENSORFOLD_CUDA_KERNELS) for comparison, else null: our own glue.
             set: ?cuda.aot.Set = null,
             glue: Glue,
@@ -282,7 +284,7 @@ pub fn Namespace(comptime Tri: type) type {
                     .mtp = drafting,
                     .speculate = drafting,
                     .speculate_early = false,
-                    .drafts = if (drafting) @intCast(@max(self.depth, self.depth_greedy)) else 0,
+                    .drafts = if (drafting) @intCast(@max(@max(self.depth, self.depth_greedy), self.ultra.drafts)) else 0,
                     .draft_probabilities = drafting,
                     .streams_exact = true,
                     .hidden_rows = true,
@@ -350,6 +352,7 @@ pub fn Namespace(comptime Tri: type) type {
                 const l = gop.value_ptr;
                 l.seq.untaught = s.untaught;
                 l.seq.identity = s.identity;
+                l.seq.ultrafast = s.ultrafast;
                 errdefer {
                     dropLane(self, l);
                     self.lanes.removeByPtr(gop.key_ptr);
@@ -358,7 +361,10 @@ pub fn Namespace(comptime Tri: type) type {
                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
                     l.draft = try mtp.Draft.initPartsKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?, headKv(self, cap));
                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, headKv(self, cap));
-                if (l.draft) |*d| d.label = s.id;
+                if (l.draft) |*d| {
+                    d.label = s.id;
+                    d.ultrafast = s.ultrafast;
+                }
                 s.cached = 0;
                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
                 // TF_KV_SHARE: the store's plan restores and adopts instead (one rank: a rank keeps no store)
@@ -614,14 +620,14 @@ pub fn Namespace(comptime Tri: type) type {
                 }
                 if (r.position != l.seq.fed + 1) return error.PositionMismatch;
                 // the window's rows past the cache's room cannot run: fewer drafts there
-                const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
+                const count = @min(@min(r.depth, lanes_draft.depthOf(self, rule, r.stream.sampling, l.seq.ultrafast)), l.seq.cap - l.seq.fed - 1);
                 if (r.rows) |path| {
                     for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
                     if (r.follow.len < path.len) return error.PositionMismatch;
-                    try self.ops().draft(d, r.follow[0..path.len], d.streams.ptr, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling), &l.chain);
+                    try self.ops().draft(d, r.follow[0..path.len], d.streams.ptr, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling, l.seq.ultrafast), &l.chain);
                 } else {
                     const first = self.value(r.first orelse return error.NoFirstToken);
-                    try self.ops().draft(d, &.{first}, d.prompt_last, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling), &l.chain);
+                    try self.ops().draft(d, &.{first}, d.prompt_last, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling, l.seq.ultrafast), &l.chain);
                 }
             }
         }

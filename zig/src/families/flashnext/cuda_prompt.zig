@@ -524,12 +524,13 @@ pub const Seq = struct {
     /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
     untaught: bool = false,
     identity: u8 = 0, // the identity its request named, 0 none (cuda_ablate.zig)
+    ultrafast: bool = false, // its request named an ultrafast id (cuda_ultrafast.zig)
     /// The format of kc and vc (the engine's --kv-cache).
     kv: kv_format.Kv = .bf16,
 
     /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
     pub fn view(s: *Seq, scores: u64) batch.SeqState {
-        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .kv = s.kv, .identity = s.identity };
+        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .kv = s.kv, .identity = s.identity, .ultrafast = s.ultrafast };
     }
 
     /// The attention kernels' page argument (zero: contiguous caches).

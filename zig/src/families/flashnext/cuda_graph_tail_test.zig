@@ -65,7 +65,7 @@ test "graph tail: a lone greedy verify's copies and row best keep today's order,
     try t.expectEqual(@as(usize, 1), D.best_calls);
     // switch on: the verify's tail queues the same calls, its draws only waits and reads
     D.reset();
-    try t.expect(draw.bestFirst(null, &.{}));
+    try t.expect(draw.bestFirst(null, &.{}, false));
     const tail: gt.Tail = .{ .before = before, .after = .{ .dst = after.dst, .n = after.n }, .head = &h, .scores = d.logits.ptr, .vocab = vocab, .rows = d.rows, .best = d.best.ptr };
     try tail.first(st);
     try tail.last(st, after.src);
@@ -76,8 +76,8 @@ test "graph tail: a lone greedy verify's copies and row best keep today's order,
     try t.expectEqual(want, got);
     try t.expect(!d.best_queued);
     // a masked or sampled draw reduces otherwise, so no verify queues its best
-    try t.expect(!draw.bestFirst(null, &.{1}));
-    try t.expect(!draw.bestFirst(.{ .seed = 3, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, &.{}));
+    try t.expect(!draw.bestFirst(null, &.{1}, false));
+    try t.expect(!draw.bestFirst(.{ .seed = 3, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, &.{}, false));
 }
 
 const Graph = struct {

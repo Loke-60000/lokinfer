@@ -51,17 +51,27 @@ pub fn matching(sm: ?mtp.Sampling, masks: []const u32, k: usize) bool {
     return masks.len == 0 and (!mtp.isSampled(sm) or (draw.usable(sm.?) and sm.?.top_k == k));
 }
 
+/// A greedy window this stream keeps by relaxed acceptance: an ultrafast stream's, past its first row.
+fn relaxed(u: @import("cuda_ultrafast.zig").Settings, d: *const mtp.Draft) bool {
+    return d.ultrafast and u.relaxedGreedy() and d.rows > 1;
+}
+
 pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scores: u64, ds: []const *mtp.Draft, sms: []const ?mtp.Sampling, masks: []const []const u32, outs: []const []u32) !void {
     if (ds.len != sms.len or ds.len != masks.len or ds.len != outs.len) return error.ProposalScoreShape;
+    const u = @import("cuda_ultrafast.zig").Settings.resolve(); // ultrafast streams' acceptance, the others' exact
     const b = h.draw_batch;
     var rows: usize = 0;
     var k: usize = 0;
     var greedy = false;
+    var greedy_relaxed = false;
     for (ds, sms, masks) |d, sm, mask| {
         rows += d.rows;
         if (mask.len != 0) continue;
-        if (!mtp.isSampled(sm)) greedy = true else if (k == 0 and draw.usable(sm.?)) k = sm.?.top_k;
+        if (!mtp.isSampled(sm)) {
+            if (relaxed(u, d)) greedy_relaxed = true else greedy = true;
+        } else if (k == 0 and draw.usable(sm.?)) k = sm.?.top_k;
     }
+    if (greedy_relaxed and k == 0) k = u.accept_topk;
     if (rows > rows_max) return error.ProposalScoreShape;
     // a lone stream has nothing to share: its own draw skips the group's whole-buffer download
     const group = b.on and ds.len > 1;
@@ -74,13 +84,19 @@ pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scor
     var row0: usize = 0;
     for (ds, sms, masks, outs) |d, sm, mask, out| {
         defer row0 += d.rows;
-        if (!group or !matching(sm, mask, k)) {
+        const can_greedy_relaxed = !mtp.isSampled(sm) and mask.len == 0 and relaxed(u, d) and k >= u.accept_topk;
+        if (!group or (!can_greedy_relaxed and (!matching(sm, mask, k) or (!mtp.isSampled(sm) and relaxed(u, d))))) {
             try draw.draws(h, st, a, d, sm, mask, out);
             continue;
         }
         var pending: [mtp.max_rows]u32 = undefined;
         if (mtp.isSampled(sm)) {
-            for (pending[0..d.rows], 0..) |*tok, r| tok.* = draw.drawTopk(a, b.vals(row0 + r, k), b.cols(row0 + r, k), null, d.fed0 + 1 + r, sm.?) catch |err| {
+            for (pending[0..d.rows], 0..) |*tok, r| tok.* = draw.drawTopkRelaxed(a, b.vals(row0 + r, k), b.cols(row0 + r, k), d.fed0 + 1 + r, sm.?, if (r + 1 < d.rows) d.ids[r + 1] else null, if (d.ultrafast) u.accept_soft else 0) catch |err| {
+                if (err == error.ProposalNonfinite) try draw.badCandidates(h, st, d, r);
+                return err;
+            };
+        } else if (can_greedy_relaxed) {
+            for (pending[0..d.rows], 0..) |*tok, r| tok.* = draw.pickGreedyRelaxed(b.vals(row0 + r, k), b.cols(row0 + r, k), if (r + 1 < d.rows) d.ids[r + 1] else null, u.accept_topk, u.accept_margin) catch |err| {
                 if (err == error.ProposalNonfinite) try draw.badCandidates(h, st, d, r);
                 return err;
             };

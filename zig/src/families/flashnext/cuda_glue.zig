@@ -649,6 +649,11 @@ pub const Glue = struct {
     pub fn topkMany(g: *const Glue, s: cuda.Stream, logits: u64, pick: u64, wts: u64, rows: usize, slots: usize) !void {
         try g.route.topk(s, logits, wt.experts_n + 1, wt.experts_n, slots - 1, pick, wts, slots, rows, true);
     }
+
+    /// After topkMany: the ultrafast rows `fast` marks take their experts from a shared set (cuda_ultrafast.zig).
+    pub fn topkBudgetMany(g: *const Glue, s: cuda.Stream, logits: u64, pick: u64, wts: u64, rows: usize, slots: usize, fast: u64, keep: usize, budget: usize, parseval: bool) !void {
+        try g.route.topkBudget(s, logits, wt.experts_n + 1, wt.experts_n, slots - 1, pick, wts, slots, rows, true, fast, keep, budget, parseval);
+    }
 };
 
 test "every entry point has its own bit" {

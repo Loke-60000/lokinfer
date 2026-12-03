@@ -322,7 +322,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
     request.salted = salt != 0;
     request.cache_salt = salt;
-    try request.named(a, @import("server.zig").identityOf(srv.config, f));
+    try request.named(a, @import("server.zig").identityOf(srv.config, f), @import("server.zig").ultrafastOf(srv.config, f));
     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
     server_mod.nameStructure(input.format, &request);
     errdefer srv.release(false, request);

@@ -332,6 +332,7 @@ pub const Scratch = struct {
     inv: u64 = 0,
     dummy: u64 = 0,
     who: u64 = 0, // each row's identity [cap] i32 when one of the pass's rows names one (cuda_ablate.zig)
+    fast: u64 = 0, // 1 for each ultrafast row [cap] i32 when the pass has one (cuda_ultrafast.zig)
     /// Pinned host copies of what a pass uploads (ids, positions, n-gram rows and sums), owned until the copies land.
     host: ?cuda.HostBuffer = null,
     /// The uploads from `host` and the event recorded after a pass's last one: the next pass waits before writing it.
@@ -501,6 +502,7 @@ pub const Scratch = struct {
         s.dummy = try s.add(gpa, d, 4096);
         try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
         s.who = try s.add(gpa, d, cap * 4);
+        s.fast = try s.add(gpa, d, cap * 4);
         try stream.synchronize();
         s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
         s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
@@ -545,6 +547,7 @@ pub const SeqState = struct {
     /// The format of kc and vc (cuda_kv.zig): bf16 rows, or --kv-cache fp8's codes and scales.
     kv: @import("cuda_kv.zig").Kv = .bf16,
     identity: u8 = 0, // the identity its request named, 0 none (cuda_ablate.zig)
+    ultrafast: bool = false, // its request named an ultrafast id (cuda_ultrafast.zig)
 };
 
 pub const scoreStride = sizes.scoreStride;

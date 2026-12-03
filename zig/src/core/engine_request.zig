@@ -85,6 +85,8 @@ pub const Request = struct {
     memory_strip: u32 = 0,
     /// The identity the request named, 1..n in TENSORFOLD_IDENTITIES' order (``Info.identities``); 0: the stock model.
     identity: u8 = 0,
+    /// The request named an ultrafast id (TENSORFOLD_ULTRAFAST_IDS): lossy verify rows and acceptance, where supported.
+    ultrafast: bool = false,
 
     /// The cache-tenant identity: null for an unsalted request, the exact numeric salt otherwise.
     pub fn cacheSalt(r: *const Request) ?u64 {
@@ -101,13 +103,16 @@ pub const Request = struct {
         return r.embedding != null or r.readout != null;
     }
 
-    /// Names identity `id` (0: stays stock), its states keyed apart from the stock model's and every other identity's.
-    pub fn named(r: *Request, a: std.mem.Allocator, id: u8) !void {
-        if (id == 0) return;
+    /// Names identity `id` (0: the stock model), ultrafast or not, its states keyed apart from every other pair's: an
+    /// ultrafast reply's rows come from fewer experts, so an exact request never resumes from them.
+    pub fn named(r: *Request, a: std.mem.Allocator, id: u8, ultrafast: bool) !void {
+        if (id == 0 and !ultrafast) return;
+        const seed = 0x61626c6174 + @as(u64, id) + (if (ultrafast) @as(u64, 0x100) else 0);
         const key = try a.dupe(u32, r.cacheKey());
-        if (key.len > 0) key[0] = 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(0x61626c6174 + @as(u64, id), std.mem.asBytes(&key[0])) & 0x7fff_ffff));
+        if (key.len > 0) key[0] = 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(seed, std.mem.asBytes(&key[0])) & 0x7fff_ffff));
         r.cache_key = key;
         r.identity = id;
+        r.ultrafast = ultrafast;
     }
 
     /// The prompt length its kept states count as: its own, or for a warm pass the request whose reply it prefills.

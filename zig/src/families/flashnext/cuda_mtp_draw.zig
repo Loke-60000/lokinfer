@@ -42,6 +42,92 @@ pub fn drawTopk(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, id
     return @intCast(try lanes.sampling.choose(gpa, v[0..vals.len], keys[0..vals.len], position, s));
 }
 
+/// Relaxed greedy verification over `vals`/`cols` (at least `topk_limit` highest candidates, any order):
+/// accepts `draft_opt` if it ranks within the top `topk_limit` and within `margin` of the top logit; else exact argmax.
+pub fn pickGreedyRelaxed(vals: []const u16, cols: []const i32, draft_opt: ?u32, topk_limit: usize, margin: f64) !u32 {
+    if (vals.len == 0 or vals.len > topk_max or vals.len != cols.len) return error.ProposalScoreShape;
+    var order: [topk_max]lanes.sampling.Candidate = undefined;
+    for (vals, cols, 0..) |b, c, i| {
+        const fv: f64 = mtp.promote(b);
+        if (!std.math.isFinite(fv) or c < 0 or c >= vocab) return error.ProposalNonfinite;
+        order[i] = .{ .value = fv, .id = @intCast(c) };
+    }
+    const n = vals.len;
+    std.mem.sort(lanes.sampling.Candidate, order[0..n], {}, struct {
+        fn less(_: void, a: lanes.sampling.Candidate, b: lanes.sampling.Candidate) bool {
+            return if (a.value != b.value) a.value > b.value else a.id < b.id;
+        }
+    }.less);
+    if (draft_opt) |draft| {
+        const limit = @min(n, topk_limit);
+        const top_v = order[0].value;
+        for (order[0..limit]) |cand| {
+            if (cand.id == draft and top_v - cand.value <= margin) return draft;
+        }
+    }
+    return @intCast(order[0].id);
+}
+
+/// Relaxed sampled verification over a row's top_k candidates: accepts `draft_opt` when u < exp(soft) * p(draft)
+/// under the filtered target distribution (temperature, top_p, min_p), otherwise falls back to exact `drawTopk`.
+pub fn drawTopkRelaxed(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, position: u64, s: Sampling, draft_opt: ?u32, soft: f64) !u32 {
+    if (draft_opt == null or soft <= 0.0) return drawTopk(gpa, vals, cols, null, position, s);
+    if (vals.len == 0 or vals.len > topk_max or vals.len != cols.len) return error.ProposalScoreShape;
+    var order: [topk_max]lanes.sampling.Candidate = undefined;
+    const n = vals.len;
+    for (vals, cols, 0..) |b, c, i| {
+        const fv: f64 = mtp.promote(b);
+        if (!std.math.isFinite(fv) or c < 0 or c >= vocab) return error.ProposalNonfinite;
+        order[i] = .{ .value = fv, .id = @intCast(c) };
+    }
+    std.mem.sort(lanes.sampling.Candidate, order[0..n], {}, struct {
+        fn less(_: void, a: lanes.sampling.Candidate, b: lanes.sampling.Candidate) bool {
+            return if (a.value != b.value) a.value > b.value else a.id < b.id;
+        }
+    }.less);
+    const t = @max(s.temperature, 1e-6);
+    var scaled: [topk_max]f64 = undefined;
+    for (0..n) |i| scaled[i] = order[i].value / t;
+    var keep = n;
+    if (s.top_p > 0.0 and s.top_p < 1.0) {
+        var probs: [topk_max]f64 = undefined;
+        var total: f64 = 0.0;
+        for (0..n) |i| {
+            probs[i] = @exp(scaled[i] - scaled[0]);
+            total += probs[i];
+        }
+        var cum: f64 = 0.0;
+        var below: usize = 0;
+        for (0..n) |i| {
+            cum += probs[i] / total;
+            if (cum < s.top_p) below += 1;
+        }
+        keep = @min(keep, below + 1);
+    }
+    if (s.min_p > 0.0) {
+        const floor = scaled[0] + s.minLog();
+        var cnt: usize = 0;
+        for (scaled[0..keep]) |x| {
+            if (x >= floor) cnt += 1;
+        }
+        keep = @max(@as(usize, 1), cnt);
+    }
+    const draft = draft_opt.?;
+    var kept_total: f64 = 0.0;
+    var draft_mass: f64 = 0.0;
+    for (0..keep) |i| {
+        const w = @exp(scaled[i] - scaled[0]);
+        kept_total += w;
+        if (order[i].id == draft) draft_mass = w;
+    }
+    if (draft_mass > 0.0 and kept_total > 0.0) {
+        const p_draft = draft_mass / kept_total;
+        const u = lanes.sampling.uniform(s.seed ^ 0x517CC1B727220A95, position, draft);
+        if (u < @exp(soft) * p_draft) return draft;
+    }
+    return drawTopk(gpa, vals, cols, null, position, s);
+}
+
 /// Single and batched heads share validation before either a greedy map or a sampled draw.
 pub fn pick(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, best: [4]f32, position: u64, sm: ?Sampling, batched: bool) !Pick {
     const tok = h.view().pickBest(best) catch |err| {
@@ -110,19 +196,35 @@ fn checkBest(st: cuda.Stream, d: *mtp.Draft, rows: ?[]const u16) !void {
     };
 }
 
-/// Whether draws reduces the window's rows to their best first: no masks, and greedy or an unusable sampling.
-pub fn bestFirst(sm: ?Sampling, masks: []const u32) bool {
-    return masks.len == 0 and (!mtp.isSampled(sm) or !usable(sm.?));
+/// Whether draws reduces the window's rows to their best first: no masks, and greedy (an ultrafast stream's relaxed
+/// greedy reads candidates instead) or an unusable sampling.
+pub fn bestFirst(sm: ?Sampling, masks: []const u32, ultrafast: bool) bool {
+    const relaxed = ultrafast and @import("cuda_ultrafast.zig").Settings.resolve().relaxedGreedy();
+    return masks.len == 0 and ((!mtp.isSampled(sm) and !relaxed) or (mtp.isSampled(sm) and !usable(sm.?)));
 }
 
 /// The window's rows drawn at their keyed positions (fed0 + 1 + r), each within its `masks` row if any.
 pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, sm: ?Sampling, masks: []const u32, out: []u32) !void {
     const n = d.rows;
+    // an ultrafast stream's acceptance; the others' draws are exact
+    const accept: ?@import("cuda_ultrafast.zig").Settings = if (d.ultrafast) .resolve() else null;
+    const first = bestFirst(sm, masks, d.ultrafast);
     var pending: [max_rows]u32 = undefined;
     const queued = d.best_queued; // TF_FLASHNEXT_GRAPH_TAIL: the verify's graph queued this best already
     d.best_queued = false;
-    if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
+    if (first and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
     if (!mtp.isSampled(sm) and masks.len == 0) {
+        if (accept) |u| if (u.relaxedGreedy() and n > 1) {
+            const k: usize = u.accept_topk;
+            const c = try candidates(h, st, d, d.logits.ptr, vocab, vocab, n, k);
+            for (pending[0..n], 0..) |*t, r| t.* = pickGreedyRelaxed(c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], if (r + 1 < n) d.ids[r + 1] else null, u.accept_topk, u.accept_margin) catch |err| {
+                if (err == error.ProposalNonfinite) try badCandidates(h, st, d, r);
+                return err;
+            };
+            @memcpy(out[0..n], pending[0..n]);
+            return;
+        };
+        if (!first and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
         try st.synchronize();
         try checkBest(st, d, null);
         for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
@@ -132,7 +234,7 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
     if (masks.len == 0) if (sm) |s| if (usable(s)) {
         const k: usize = s.top_k;
         const c = try candidates(h, st, d, d.logits.ptr, vocab, vocab, n, k);
-        for (pending[0..n], 0..) |*t, r| t.* = drawTopk(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, s) catch |err| {
+        for (pending[0..n], 0..) |*t, r| t.* = drawTopkRelaxed(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], d.fed0 + 1 + r, s, if (r + 1 < n) d.ids[r + 1] else null, if (accept) |u| u.accept_soft else 0) catch |err| {
             if (err == error.ProposalNonfinite) {
                 try badCandidates(h, st, d, r);
             }

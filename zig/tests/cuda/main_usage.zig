@@ -155,6 +155,7 @@ pub const usage =
     \\  qmmf-prompt-bench        rank0 normal-main weighted A-B-A timings, plus separate MTP hidden timings
     \\  qmmf-prompt-mx           relaxed MXFP8 prompt tile: FP64 bound, row bytes independent of the call's rows, timed against the lane
     \\  qmmf-prompt-mx-exact     exact-order MXFP8 prompt tile: outputs differing in bits from the lane (none), timed against the lane and relaxed tile
+    \\  route-budget             ultrafast rows' shared expert set: unmarked rows keep the exact picks, the set stays in budget, reruns match
     \\  qmm-prefill-many-bench    same-process A-B-A screening for the GB10 launch fusion
     \\  prompt-swiglu-contract    the lean gate/up SwiGLU pair against two products and the act kernel, controls red
     \\  prompt-swiglu-bench       same-process A-B-A: the lean SwiGLU pair against two products and the act kernel

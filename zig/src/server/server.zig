@@ -66,12 +66,21 @@ pub fn decisionIdentity(config: Config, f: Value) u8 {
     return decisionOf(config, f) orelse identityOf(config, f);
 }
 
-/// The identity the request's model id names, 1..n of Config.identities; 0: the stock model.
+/// The identity the request's model id names, 1..n of Config.identities (an ultrafast id its base's); 0: the stock model.
 pub fn identityOf(config: Config, f: Value) u8 {
     const m = f.get("model") orelse return 0;
     if (m != .string) return 0;
     for (config.identities, 1..) |id, i| if (std.mem.eql(u8, m.string, id)) return @intCast(i);
+    for (config.ultrafast_ids, config.ultrafast_identities) |id, identity| if (std.mem.eql(u8, m.string, id)) return identity;
     return 0;
+}
+
+/// Whether the request's model id is one of TENSORFOLD_ULTRAFAST_IDS.
+pub fn ultrafastOf(config: Config, f: Value) bool {
+    const m = f.get("model") orelse return false;
+    if (m != .string) return false;
+    for (config.ultrafast_ids) |id| if (std.mem.eql(u8, m.string, id)) return true;
+    return false;
 }
 
 pub const Server = struct {

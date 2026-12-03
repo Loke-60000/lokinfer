@@ -65,6 +65,10 @@ pub const Config = struct {
     /// at the same index of `decision_identities` (0 the stock model); a text route refuses them.
     decision_ids: []const []const u8 = &.{},
     decision_identities: []const u8 = &.{},
+    /// TENSORFOLD_ULTRAFAST_IDS' model ids (each in model_ids): a request naming one is the identity at the same index
+    /// of `ultrafast_identities` (0 the stock model), ultrafast (Request.ultrafast).
+    ultrafast_ids: []const []const u8 = &.{},
+    ultrafast_identities: []const u8 = &.{},
     /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
     spark_stats: bool = false,
     /// Null keeps every reply identical to a server that has no compaction.

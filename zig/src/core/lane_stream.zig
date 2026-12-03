@@ -119,6 +119,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .decide = r.decide,
         .untaught = r.untaught,
         .identity = r.identity,
+        .ultrafast = r.ultrafast,
         .images = r.images,
         .audios = r.audios,
         .key = if (memory_active) &.{} else r.cache_key,

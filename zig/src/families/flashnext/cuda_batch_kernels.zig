@@ -45,6 +45,7 @@ pub const Forms = struct {
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
     mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
     mx_exact: bool = false, // TF_FLASHNEXT_PROMPT_MX_EXACT: those projections on the exact-order tile, the exact kernels' bits
+    ultrafast: @import("cuda_ultrafast.zig").Settings = .{}, // TF_FLASHNEXT_ULTRAFAST_*: what ultrafast rows give up
 
     pub fn resolve() Forms {
         return .{
@@ -57,6 +58,7 @@ pub const Forms = struct {
             .readout_fused = @import("readout_fused.zig").on(),
             .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
             .mx_exact = @import("cuda_prompt_knobs.zig").mxExact(),
+            .ultrafast = @import("cuda_ultrafast.zig").Settings.resolve(),
         };
     }
 };

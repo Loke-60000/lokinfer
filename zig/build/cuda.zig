@@ -159,6 +159,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const mx_exact = b.addRunArtifact(runner_exe);
     mx_exact.addArg("qmmf-prompt-mx-exact");
     b.step("qmmf-prompt-mx-exact", "MXFP8 prompt tiles against the exact lane on the GPU: differing bits and median times").dependOn(&mx_exact.step);
+    const route_budget = b.addRunArtifact(runner_exe);
+    route_budget.addArg("route-budget");
+    b.step("route-budget", "Ultrafast rows' shared expert set on the GPU: unmarked rows exact, the set in budget, reruns the same").dependOn(&route_budget.step);
     const tfq3_limits = b.addRunArtifact(runner_exe);
     tfq3_limits.addArgs(&.{ "kernel-contract", "tfq3" });
     b.step("tfq3-contract-limits", "TFQ3 launch resources against the compiled CUDA images").dependOn(&tfq3_limits.step);

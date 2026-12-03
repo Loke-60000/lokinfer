@@ -8,8 +8,10 @@ const mtp = @import("cuda_mtp.zig");
 /// The fields `rule` and `stopFor` read from the backend: its lanes by stream and its alone rules.
 const Fake = struct {
     lanes: std.AutoHashMapUnmanaged(*lanes.Stream, void) = .empty,
+    depth: usize = mtp.default_depth,
     depth_greedy: usize = mtp.default_depth_greedy,
     confidence: f64 = mtp.default_confidence,
+    ultra: @import("cuda_ultrafast.zig").Settings = .{},
 };
 
 fn stream(finished: bool, paused: bool) lanes.Stream {
@@ -50,14 +52,29 @@ test "draft rule: two open greedy lanes honour the configured confidence (#4803)
     try f.lanes.put(t.allocator, &b, {});
     const r = draft.rule(&f, 2);
     try t.expectEqual(@as(f64, -0.15), r.greedy_stop);
-    try t.expectEqual(@as(f64, -0.15), draft.stopFor(&f, r, null));
-    try t.expectEqual(@as(f64, -0.15), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 0 }));
+    try t.expectEqual(@as(f64, -0.15), draft.stopFor(&f, r, null, false));
+    try t.expectEqual(@as(f64, -0.15), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 0 }, false));
 }
 
 test "draft rule: a sampled stream keeps the engine's stop rule, a greedy one takes the round's" {
     const f: Fake = .{};
     const r: draft.Rule = .{ .greedy = 8, .greedy_stop = 0.6 };
-    try t.expectEqual(@as(f64, 0.6), draft.stopFor(&f, r, null));
-    try t.expectEqual(@as(f64, 0.6), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 0 }));
-    try t.expectEqual(@as(f64, -0.4), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 1 }));
+    try t.expectEqual(@as(f64, 0.6), draft.stopFor(&f, r, null, false));
+    try t.expectEqual(@as(f64, 0.6), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 0 }, false));
+    try t.expectEqual(@as(f64, -0.4), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 1 }, false));
+}
+
+test "draft rule: an ultrafast stream takes its own depth and stop rule, cut like the others' in a wide round" {
+    const f: Fake = .{ .ultra = .{ .drafts = 10, .confidence = -0.1 } };
+    const sampled: mtp.Sampling = .{ .seed = 1, .temperature = 1 };
+    const alone = draft.rule(&f, 1);
+    try t.expectEqual(@as(f64, -0.1), draft.stopFor(&f, alone, null, true));
+    try t.expectEqual(@as(f64, -0.1), draft.stopFor(&f, alone, sampled, true));
+    try t.expectEqual(@as(usize, 10), draft.depthOf(&f, alone, null, true));
+    try t.expectEqual(@as(usize, 10), draft.depthOf(&f, alone, sampled, true));
+    try t.expectEqual(@as(usize, 8), draft.depthOf(&f, alone, null, false));
+    try t.expectEqual(mtp.default_depth, draft.depthOf(&f, alone, sampled, false));
+    const wide = draft.rule(&f, draft.default_wide + 1);
+    try t.expectEqual(mtp.default_depth, draft.depthOf(&f, wide, null, true));
+    try t.expectEqual(@as(usize, 10), draft.depthOf(&f, wide, sampled, true));
 }

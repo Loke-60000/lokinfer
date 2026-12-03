@@ -268,6 +268,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_SPARK_GRAPHS` | release, tool, test | other |
 | `TENSORFOLD_TOOL_GRAMMAR` | release, tool, test | other |
 | `TENSORFOLD_TOOL_ID_KEY_FILE` | release, tool, test | loads |
+| `TENSORFOLD_ULTRAFAST_IDS` | release, tool, test | other |
 | `TENSORFOLD_UNIFIED_HOST_COUNTS` | release, tool, test | other |
 | `TENSORFOLD_VIDEO_TOKENS` | test | other |
 | `TENSORFOLD_WEB_NO_PROMPT` | release, tool, test | other |
@@ -586,6 +587,15 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_TOP_K` | release, tool, test | other |
 | `TF_FLASHNEXT_TOP_P` | release, tool, test | other |
 | `TF_FLASHNEXT_TP` | release, tool, test | loads |
+| `TF_FLASHNEXT_ULTRAFAST_ACCEPT_MARGIN` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_ACCEPT_SOFT` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_ACCEPT_TOPK` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_CONFIDENCE` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_DRAFTS` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_BUDGET` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_BUDGET_MAX` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_KEEP` | release, tool, test | other |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_PARSEVAL` | release, tool, test | other |
 | `TF_FLASHNEXT_VERIFY_HOST_LOGITS` | release, tool, test | other |
 | `TF_FLASHNEXT_WARM_AHEAD` | release, tool, test | other |
 | `TF_FLASHNEXT_WINDOW_CHECK` | release, tool, test | other |

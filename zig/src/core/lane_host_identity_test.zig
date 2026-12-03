@@ -86,7 +86,7 @@ test "an identity keeps and resumes its own states: never a stock one's or anoth
     var a1: Box = .{};
     defer a1.tokens.deinit(gpa);
     var ra1: Request = .{ .prompt = &t1, .max_tokens = 6, .history_len = 8 };
-    try ra1.named(arena.allocator(), 1);
+    try ra1.named(arena.allocator(), 1, false);
     try e.submit(2, &ra1, .{ .ctx = &a1, .event = Box.event });
     try std.testing.expectEqual(Reason.length, a1.wait());
     try std.testing.expectEqual(@as(?u32, 0), a1.cached);
@@ -102,7 +102,7 @@ test "an identity keeps and resumes its own states: never a stock one's or anoth
     var a2: Box = .{};
     defer a2.tokens.deinit(gpa);
     var ra2: Request = .{ .prompt = t2.items, .max_tokens = 12, .history_len = @intCast(t2.items.len - 2) };
-    try ra2.named(arena.allocator(), 1);
+    try ra2.named(arena.allocator(), 1, false);
     try e.submit(3, &ra2, .{ .ctx = &a2, .event = Box.event });
     try std.testing.expectEqual(Reason.length, a2.wait());
     try std.testing.expectEqual(@as(?u32, 8), a2.cached);
@@ -123,7 +123,7 @@ test "an identity keeps and resumes its own states: never a stock one's or anoth
     var b1: Box = .{};
     defer b1.tokens.deinit(gpa);
     var rb1: Request = .{ .prompt = t2.items, .max_tokens = 12, .history_len = @intCast(t2.items.len - 2) };
-    try rb1.named(arena.allocator(), 2);
+    try rb1.named(arena.allocator(), 2, false);
     try e.submit(5, &rb1, .{ .ctx = &b1, .event = Box.event });
     try std.testing.expectEqual(Reason.length, b1.wait());
     try std.testing.expectEqual(@as(?u32, 0), b1.cached);
@@ -132,8 +132,24 @@ test "an identity keeps and resumes its own states: never a stock one's or anoth
     for (Snaps.kept.items[by_s2..]) |id| try std.testing.expectEqual(@as(u8, 2), id);
     // identity 0 is the stock model: the request is left as it is
     var r0: Request = .{ .prompt = &t1, .max_tokens = 1 };
-    try r0.named(arena.allocator(), 0);
+    try r0.named(arena.allocator(), 0, false);
     try std.testing.expectEqual(@as(usize, 0), r0.cache_key.len);
+}
+
+test "an ultrafast request's states are keyed apart from its base's, and each pair from every other" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prompt = [_]u32{ 5, 6, 7 };
+    var firsts: [4]u32 = undefined;
+    for ([_]u8{ 0, 1 }, 0..) |id, i| for ([_]bool{ false, true }, 0..) |fast, j| {
+        var r: Request = .{ .prompt = &prompt, .max_tokens = 1 };
+        try r.named(arena.allocator(), id, fast);
+        try std.testing.expectEqual(fast, r.ultrafast);
+        try std.testing.expectEqual(id, r.identity);
+        try std.testing.expectEqualSlices(u32, prompt[1..], r.cacheKey()[1..]);
+        firsts[i * 2 + j] = r.cacheKey()[0];
+    };
+    for (firsts, 0..) |a, i| for (firsts[i + 1 ..]) |b| try std.testing.expect(a != b);
 }
 
 test "identities: the list in order, the legacy pair, the errors" {

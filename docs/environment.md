@@ -76,6 +76,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TENSORFOLD_ROWS_COMPRESS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: the disk tier compresses each block and state file it writes, without loss. Every second byte of a row (a bf16 value's sign and exponent) is Huffman coded and the other bytes are stored as they are; with a key file, the compressed bytes are what is encrypted. Cache rows take about 1.4 times less disk space and daily write budget. Compressing costs about 1 second of one CPU core per GiB on the writer, and reading back costs about 2.3 seconds per GiB, which can be slower than reading the rows uncompressed from a fast disk. Files written either way are read either way |
 | `TENSORFOLD_ROWS_KEY_FILE` | The path of a file that holds a 256-bit key, as 32 raw bytes or 64 hex digits. The prompt states written to disk are then encrypted with it ([API](api.md#conversations-on-disk)). When this is unset or empty, the files are written as before. If the file cannot be read or holds no key in either form, the disk store does not open; the message names this setting but never shows the path or what the file holds |
 | `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
+| `TENSORFOLD_ULTRAFAST_IDS` | `id=base` entries: model ids that answer as their base model or identity, ultrafast. Flash Next on CUDA only; elsewhere an ultrafast id answers as its base ([api](api.md#ultrafast-ids)) |
 | `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
 | `TENSORFOLD_DECISION_SHARE` | The share of the engine's time decision steps take while other streams decode; (0, 1], default 0.1 |
 | `TENSORFOLD_DECISION_MAX_TOKENS` | The longest decision prompt, in tokens; a whole number, default 16,384 |
@@ -265,6 +266,15 @@ stops the start with the variable, the supplied text and the accepted forms.
 | `TF_FLASHNEXT_CONFIDENCE` | Finite number, negative values included; default -0.4, the chain's own stop |
 | `TF_FLASHNEXT_MTP_QSA_GUIDE` | Exactly `0` or `1`; default off. `1` lets a draft past `TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT` tokens attend to the key blocks layer 43 selected in the last verify, plus the 64 newest tokens. Drafts only, so replies are unchanged |
 | `TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT` | Whole token count; default 65536 |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_BUDGET` | Whole expert count, 0 to 512; default 18. The experts an ultrafast stream's verify rows share in a pass, besides the experts the pass's other rows pick. `0` keeps each ultrafast row's own top 10 |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_BUDGET_MAX` | Whole expert count, 0 to 512; default 64. The shared set grows by two experts a row past nine ultrafast rows, up to this |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_KEEP` | Whole expert count, 1 to 10; default 4. Each ultrafast row's best experts, always kept |
+| `TF_FLASHNEXT_ULTRAFAST_MOE_PARSEVAL` | Exactly `0` or `1`; default on. `1` weighs a row's kept experts over its full top-10 mass, `0` over the mass it kept |
+| `TF_FLASHNEXT_ULTRAFAST_ACCEPT_TOPK` | Whole rank, 0 to 64; default 3. An ultrafast greedy stream keeps a draft that ranks this high in its row and sits within `TF_FLASHNEXT_ULTRAFAST_ACCEPT_MARGIN` logits of the best. `0` or `1` accepts only the best |
+| `TF_FLASHNEXT_ULTRAFAST_ACCEPT_MARGIN` | Number of logits, 0 or more; default 2 |
+| `TF_FLASHNEXT_ULTRAFAST_ACCEPT_SOFT` | Number, 0 or more; default 0.35. An ultrafast sampled stream keeps a draft with e^s times its probability. `0` draws exactly |
+| `TF_FLASHNEXT_ULTRAFAST_DRAFTS` | Whole draft count; default 8, then clamped to 1 through 15. Ultrafast streams' chains, sampled and greedy |
+| `TF_FLASHNEXT_ULTRAFAST_CONFIDENCE` | Finite number, negative values included; default -0.1. Ultrafast streams' `TF_FLASHNEXT_CONFIDENCE` |
 | `TF_FLASHNEXT_PROMPT` | Exactly `rows` for the rows path; unset or blank keeps the plain path |
 | `TF_FLASHNEXT_DRAFT_HEAD` | Exactly `bf16` or `affine4`; unset or blank is `affine4`, a bf16 language head's draft rows held as 4-bit affine groups of 32. `bf16` keeps the rows as stored. Drafts only, so replies are unchanged |
 

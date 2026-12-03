@@ -26,12 +26,13 @@ pub const RouteRows = struct {
     few_fn: Function,
     wide_fn: Function,
     topk_fn: Function,
+    topk_budget_fn: Function,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
-        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .topk_fn = try mod.function("tf_route_topk") };
+        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .topk_fn = try mod.function("tf_route_topk"), .topk_budget_fn = try mod.function("tf_route_topk_budget") };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
         return r;
@@ -74,6 +75,25 @@ pub const RouteRows = struct {
         a.add(@as(i32, @intCast(slots)));
         a.add(@as(i32, @intFromBool(shared)));
         try launch_.launch(g.topk_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+    }
+
+    /// After `topk` on the same rows: the rows `fast` marks (i32, nonzero) take their top_k from a set of `budget`
+    /// experts they share with the other rows' picks, each keeping its best `keep` (rows <= 64, experts <= 512).
+    pub fn topkBudget(g: *const RouteRows, s: Stream, l: u64, ld: usize, experts: usize, top_k: usize, picks: u64, wts: u64, slots: usize, rows: usize, shared: bool, fast: u64, keep: usize, budget: usize, parseval: bool) !void {
+        const need = experts + @intFromBool(shared);
+        if (experts > 512 or rows == 0 or rows > 64 or top_k == 0 or top_k > 16 or top_k > experts or slots < top_k + @intFromBool(shared) or ld < need) return error.RowShape;
+        var a: launch_.Args = .{};
+        a.add(l);
+        for ([_]usize{ ld, experts, top_k }) |v| a.add(@as(i32, @intCast(v)));
+        a.add(picks);
+        a.add(wts);
+        a.add(@as(i32, @intCast(slots)));
+        a.add(@as(i32, @intFromBool(shared)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(fast);
+        for ([_]usize{ keep, budget }) |v| a.add(@as(i32, @intCast(v)));
+        a.add(@as(i32, @intFromBool(parseval)));
+        try launch_.launch(g.topk_budget_fn, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
     }
 };
 

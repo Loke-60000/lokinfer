@@ -226,6 +226,25 @@ which Flash Next reads once and keeps, then reads each question from a copy of t
 1,806-token input, which took 4.3 s each meanwhile and 0.84 s on an idle server. A decision's own cache sits outside the streams' memory plan, so a prompt
 longer than `TENSORFOLD_DECISION_MAX_TOKENS` (16,384 by default) fails with HTTP 500.
 
+## Ultrafast ids
+
+`TENSORFOLD_ULTRAFAST_IDS` gives a model or an identity a second, faster id that is not exact: `id=base` entries,
+commas or newlines apart, where `base` is `--name`, an `--alias` or a `TENSORFOLD_IDENTITIES` id. `GET /v1/models`
+lists each id, and a chat request naming one answers as its base with three changes, on Flash Next on CUDA:
+
+- Its verify rows take their experts from a set they share. The set holds every other row's own experts of the pass
+  and each ultrafast row's best `TF_FLASHNEXT_ULTRAFAST_MOE_KEEP`, filled by routing mass up to
+  `TF_FLASHNEXT_ULTRAFAST_MOE_BUDGET` experts.
+- A greedy stream keeps a draft that ranks in its row's top `TF_FLASHNEXT_ULTRAFAST_ACCEPT_TOPK` within
+  `TF_FLASHNEXT_ULTRAFAST_ACCEPT_MARGIN` logits of the best, and a sampled stream keeps a draft with e^`_ACCEPT_SOFT`
+  times its probability.
+- Its chains run `TF_FLASHNEXT_ULTRAFAST_DRAFTS` deep and stop by `TF_FLASHNEXT_ULTRAFAST_CONFIDENCE`.
+
+Requests that name any other id keep the exact model's bits, also in a pass they share with ultrafast streams: their
+experts are picked before the shared set is made and are never changed. An ultrafast request's cached states are keyed
+apart from its base's, so an exact request never resumes from rows an ultrafast one wrote. Other engines answer an
+ultrafast id as its base.
+
 ## Rerank
 
 `POST /v1/rerank` (also `/rerank`, and by `PUT` as SGLang takes it) scores each document against a query with a

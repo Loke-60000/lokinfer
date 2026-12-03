@@ -220,6 +220,7 @@ test {
     _ = @import("connection_arena_test.zig");
     _ = @import("decisions.zig");
     _ = @import("decisions_test.zig");
+    _ = @import("base_ids.zig");
     _ = @import("systemone.zig");
     _ = @import("systemone_test.zig");
     _ = @import("rerank_test.zig");

@@ -104,6 +104,7 @@ test "draft sources: CUDA Flash Next follows the loaded checkpoint head" {
     b.head = null;
     b.depth = 8;
     b.depth_greedy = 8;
+    b.ultra = .{};
     try check(b.facts(), null, true, false);
     b.head = present(@TypeOf(b.head.?));
     try check(b.facts(), null, true, true);

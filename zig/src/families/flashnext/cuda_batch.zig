@@ -121,6 +121,8 @@ pub fn Pass(comptime Tri: type) type {
         staged: bool = false,
         /// This round's lanes take their attention in one launch a kernel (batch_lanes, TF_FLASHNEXT_ATTN_LANES).
         lanes_attn: bool = false,
+        /// This pass's ultrafast rows (cuda_ultrafast.stage): their experts come from a shared set.
+        fast_rows: usize = 0,
 
         // ---- launches ----------------------------------------------------------------------------------------
 
@@ -476,6 +478,12 @@ pub fn Pass(comptime Tri: type) type {
             try self.copy(keep.moe_x, s.mixed, n * dims * 2);
             try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
             try self.tri.topkMany(s.router_l, s.picks, s.wts, n, s.slots);
+            // ultrafast rows then take their experts from a set they share; every other row keeps the picks above
+            if (comptime @hasDecl(Tri, "topkBudgetMany")) if (self.fast_rows > 0) {
+                const u = self.k.forms.ultrafast;
+                const budget = u.budgetFor(self.fast_rows);
+                if (budget > 0) try self.tri.topkBudgetMany(s.router_l, s.picks, s.wts, n, s.slots, s.fast, u.keep, budget, u.parseval);
+            };
             try self.copy(keep.moe_ids, s.picks, pairs * 4);
             try self.copy(keep.moe_wts, s.wts, pairs * 4);
             const e = experts_n + 1;
@@ -512,6 +520,7 @@ pub fn Pass(comptime Tri: type) type {
             for (0..blocks) |b| pos[4 * b] = @intCast(if (self.lanes.len > 0) self.lanes[b].pos else self.pos0 + b * att_rows);
             try self.upload(s.pos, std.mem.sliceAsBytes(pos));
             try ablate.stage(self, n);
+            try @import("cuda_ultrafast.zig").stage(self, n);
             self.lanes_attn = batch_lanes.useAttn(self, n);
             if (self.lanes_attn) try batch_lanes.stageAttn(self);
             if (!self.prepared) try s.uploaded();
