@@ -82,7 +82,8 @@ pub fn runPiece(one: anytype, score_rows: u64) !void {
     const d = one.d;
     const s = one.p.s;
     if (one.kv_only or !window_graph.enabled() or d.media != null) return one.run();
-    const key: window_graph.HeadKey = .init(d, one.m, one.last, one.score, one.input, s, score_rows);
+    const guide_src: u64 = if (@hasField(@TypeOf(one.p.*), "hooks")) one.p.hooks.qsa_guide_src else 0;
+    const key: window_graph.HeadKey = .initGuide(d, one.m, one.last, one.score, one.input, s, score_rows, guide_src);
     try e.graphs.head.run(e.gpa, e.stream.*, key, one);
 }
 

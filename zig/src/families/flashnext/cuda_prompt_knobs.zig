@@ -14,6 +14,19 @@ pub fn mxExact() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_MX_EXACT", false) catch false;
 }
 
+/// Target attention layer whose verify-time QSA key selection guides long-context MTP draft attention (layer 43 -> ai 10).
+pub const qsa_guide_ai: usize = 10;
+
+/// TF_FLASHNEXT_MTP_QSA_GUIDE=1: past mtpQsaMinContext(), MTP draft steps reuse target layer 43's verify QSA keys + 64 recent tokens.
+pub fn mtpQsaGuide() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_MTP_QSA_GUIDE", false) catch false;
+}
+
+/// TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT=N: context length where guided MTP draft attention activates (default 65536).
+pub fn mtpQsaMinContext() usize {
+    return @import("sys").environment.read(usize, "TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT", 65536) catch 65536;
+}
+
 test "unset, the MXFP8 projections of 1,024 columns or more take the prompt tile" {
     if (std.c.getenv("TF_FLASHNEXT_PROMPT_MX128") == null) try std.testing.expectEqual(@as(usize, 1024), mx128MinN());
 }

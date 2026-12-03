@@ -111,6 +111,7 @@ pub const Kernels = struct {
     select: cuda.Function,
     select_lanes: cuda.Function,
     ablate: cuda.Function, // writer outputs corrected by each row's identity (cuda_ablate.zig)
+    qsa_guide_apply: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -154,6 +155,7 @@ pub const Kernels = struct {
         k.select = try k.batch.function("fn_qsa_select");
         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
         k.ablate = try k.batch.function("fn_ablate_rows");
+        k.qsa_guide_apply = try k.batch.function("fn_qsa_guide_apply");
         k.gdn = try Gdn.load(k.batch, "");
         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
         k.front_log = try k.batch.function("fn_gdn_front_log");

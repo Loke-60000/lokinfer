@@ -136,6 +136,10 @@ pub const Draft = struct {
     best_ahead: bool = false,
     /// TF_FLASHNEXT_GRAPH_TAIL: the verify queued that reduction after its pass, so draws skips its own.
     best_queued: bool = false,
+    /// TF_FLASHNEXT_MTP_QSA_GUIDE: target layer 43 verify QSA keys [max_rows, index_idw] i32 (allocated lazily when enabled).
+    qsa_guide: ?cuda.DeviceBuffer = null,
+    qsa_guide_valid: bool = false,
+    qsa_guide_row: usize = 0,
 
     /// `saved`'s pieces and the spares' size at the model's heads: conv windows, projection rows, tail, n-gram rows.
     pub const Layout = struct {
@@ -397,9 +401,18 @@ pub const Draft = struct {
         d.pending = 0;
     }
 
+    /// Lazily allocates the device buffer holding target layer 43's verify-time QSA selection [max_rows, index_idw] i32.
+    pub fn ensureQsaGuide(d: *Draft, driver: *const cuda.Driver) !u64 {
+        if (d.qsa_guide) |b| return b.ptr;
+        const b = try cuda.DeviceBuffer.alloc(driver, max_rows * wt.index_idw * 4);
+        d.qsa_guide = b;
+        return b.ptr;
+    }
+
     pub fn deinit(d: *Draft) void {
         if (d.stream) |stream| cuda.completion.drain(stream.d, stream, "Flash Next draft work did not drain before release");
         d.gpa.free(d.host);
+        if (d.qsa_guide) |*b| b.free();
         for (&d.spare) |*b| b.free();
         if (d.log) |*b| b.free();
         d.saved.free();
@@ -421,6 +434,8 @@ pub const Draft = struct {
         d.rows = 0;
         d.log_first = 0;
         d.pending = 0;
+        d.qsa_guide_valid = false;
+        d.qsa_guide_row = 0;
     }
 };
 

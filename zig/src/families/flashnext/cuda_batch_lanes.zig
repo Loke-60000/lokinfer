@@ -124,6 +124,15 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
     var a: cuda.Args = .{};
     inline for (.{ scores, li, s.qids, s.qnk, s.qspr, cint(nb), cint(wt.index_idw), cint(wt.index_top), cint(wt.index_ratio) }) |v| a.add(v);
     try cuda.launch.launch(pass.k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, pass.stream, &a);
+    if (ai == @import("cuda_prompt_knobs.zig").qsa_guide_ai) {
+        var row0: usize = 0;
+        for (pass.lanes) |l| {
+            if (l.qsa_guide_dst != 0 and (l.pos + l.rows) / wt.index_ratio > wt.index_top) {
+                try pass.copy(l.qsa_guide_dst, s.qids + row0 * wt.index_idw * 4, l.rows * wt.index_idw * 4);
+            }
+            row0 += l.rows;
+        }
+    }
     if (narrow) {
         try g.attnChunksLanesKv8(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
     } else try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);

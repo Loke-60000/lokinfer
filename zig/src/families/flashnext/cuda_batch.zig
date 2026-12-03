@@ -364,14 +364,17 @@ pub fn Pass(comptime Tri: type) type {
                 // shared rounds: each lane's rope, cache writes, selection and attention on its own stream's caches
                 const own_seq = self.seq;
                 const own_pos0 = self.pos0;
+                const own_guide_dst = self.hooks.qsa_guide_dst;
                 defer {
                     self.seq = own_seq;
                     self.pos0 = own_pos0;
+                    self.hooks.qsa_guide_dst = own_guide_dst;
                 }
                 var row0: usize = 0;
                 for (self.lanes, 0..) |l, i| {
                     self.seq = l.seq;
                     self.pos0 = l.pos;
+                    self.hooks.qsa_guide_dst = l.qsa_guide_dst;
                     try self.attnRows(lw, ai, pa + row0 * pn * 2, l.rows, .{ .pos = s.pos + i * 16, .q = s.q + row0 * h.q * head_dim * 2, .iq = s.iq + row0 * index_heads * index_dim * 2, .ao = s.ao + row0 * h.q * head_dim * 2 });
                     row0 += l.rows;
                 }
@@ -414,19 +417,36 @@ pub fn Pass(comptime Tri: type) type {
                     const pos = at.pos + (r0 / att_rows) * 16;
                     const iq = at.iq + r0 * index_heads * index_dim * 2;
                     const sel = r0 - g0; // this block's rows in the selection buffers
-                    // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
-                    if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
-                    var a: cuda.Args = .{};
-                    a.add(self.seq.scores);
-                    a.add(pos);
-                    a.add(s.qids + sel * idw * 4);
-                    a.add(s.qnk + sel * 4);
-                    a.add(s.qspr + sel * 4);
-                    a.add(cint(nb));
-                    a.add(cint(idw));
-                    a.add(cint(top));
-                    a.add(cint(ratio));
-                    try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
+                    const guided = self.hooks.qsa_guide_src != 0 and self.lanes.len == 0 and ends / ratio > top;
+                    if (guided) {
+                        var ga: cuda.Args = .{};
+                        ga.add(self.hooks.qsa_guide_src);
+                        ga.add(pos);
+                        ga.add(s.qids + sel * idw * 4);
+                        ga.add(s.qnk + sel * 4);
+                        ga.add(s.qspr + sel * 4);
+                        ga.add(cint(idw));
+                        ga.add(cint(top));
+                        ga.add(cint(ratio));
+                        try cuda.launch.launch(self.k.qsa_guide_apply, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, self.stream, &ga);
+                    } else {
+                        // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
+                        if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
+                        var a: cuda.Args = .{};
+                        a.add(self.seq.scores);
+                        a.add(pos);
+                        a.add(s.qids + sel * idw * 4);
+                        a.add(s.qnk + sel * 4);
+                        a.add(s.qspr + sel * 4);
+                        a.add(cint(nb));
+                        a.add(cint(idw));
+                        a.add(cint(top));
+                        a.add(cint(ratio));
+                        try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
+                        if (ai == @import("cuda_prompt_knobs.zig").qsa_guide_ai and self.hooks.qsa_guide_dst != 0 and ends / ratio > top) {
+                            try self.copy(self.hooks.qsa_guide_dst + r0 * idw * 4, s.qids + sel * idw * 4, m * idw * 4);
+                        }
+                    }
                     if (!fused) {
                         const chunks = cdiv(@min(ends, wt.dense_keys), 512);
                         if (narrow) {

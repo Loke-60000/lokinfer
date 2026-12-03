@@ -155,6 +155,10 @@ pub const Hooks = struct {
     marks: [max_marks]Mark = .{ .{}, .{} },
     /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best around the pass, in its graph when it has one.
     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
+    /// TF_FLASHNEXT_MTP_QSA_GUIDE: destination [rows, index_idw] i32 for layer 43 verify QSA selection (0: off).
+    qsa_guide_dst: u64 = 0,
+    /// TF_FLASHNEXT_MTP_QSA_GUIDE: source [index_idw] i32 of guided keys for MTP draft attention (0: off).
+    qsa_guide_src: u64 = 0,
 };
 
 /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
@@ -547,7 +551,7 @@ pub const scoreStride = sizes.scoreStride;
 pub const scoreBytes = sizes.scoreBytes;
 
 /// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows and scores.
-pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0 };
+pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0, qsa_guide_dst: u64 = 0 };
 
 /// The engine's resident weights the pass reads.
 pub const Model = struct {

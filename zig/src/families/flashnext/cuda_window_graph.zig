@@ -135,6 +135,7 @@ pub const Key = struct {
             const tv = tail.values();
             h.values(&tv);
         }
+        if (hooks.qsa_guide_dst != 0) h.values(&[_]u64{hooks.qsa_guide_dst});
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
@@ -148,9 +149,16 @@ pub const HeadKey = struct {
     moving: u64,
 
     pub fn init(d: anytype, rows: usize, last: bool, scores: bool, input: u64, s: *const parts.Scratch, score_rows: u64) HeadKey {
+        return initGuide(d, rows, last, scores, input, s, score_rows, 0);
+    }
+
+    pub fn initGuide(d: anytype, rows: usize, last: bool, scores: bool, input: u64, s: *const parts.Scratch, score_rows: u64, guide_src: u64) HeadKey {
         var h: Hash = .{};
-        h.geometry(.at(d.len + rows, d.cap));
+        var g = Geometry.at(d.len + rows, d.cap);
+        if (guide_src != 0) g.score_grid = 0;
+        h.geometry(g);
         h.values(&[_]u64{ d.gen, d.cap, d.kc.ptr, input, d.out.ptr, d.dlogits.ptr, s.h, s.cap, score_rows });
+        if (guide_src != 0) h.values(&[_]u64{guide_src});
         return .{ .rows = @intCast(rows), .last = last, .scores = scores, .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
@@ -171,6 +179,7 @@ pub const SharedKey = struct {
             h.fixed(l.rows);
             h.geometry(.at(l.pos + l.rows, l.seq.cap));
             h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
+            if (l.qsa_guide_dst != 0) h.values(&[_]u64{l.qsa_guide_dst});
             h.keep(l.keep);
             rows += l.rows;
         }

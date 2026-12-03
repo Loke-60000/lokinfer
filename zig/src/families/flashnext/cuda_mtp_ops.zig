@@ -175,8 +175,13 @@ pub fn Ops(comptime Tri: type) type {
                 plan.prefillPiece(s.cap)
             else
                 @max(@as(usize, 1), @min(piece_rows, s.cap / 2));
+            const knobs = @import("cuda_prompt_knobs.zig");
+            const guide_src: u64 = if (!lean and knobs.mtpQsaGuide() and d.qsa_guide_valid and d.qsa_guide != null and d.media == null and d.len >= knobs.mtpQsaMinContext())
+                d.qsa_guide.?.ptr + d.qsa_guide_row * wt.index_idw * 4
+            else
+                0;
             // the engine's block scores (the passes share one stream), for rows past 2,048 keys of the head's cache
-            const score_rows = if (lean) 0 else try e.reserveScores(d.cap, piece);
+            const score_rows = if (lean or guide_src != 0) 0 else try e.reserveScores(d.cap, piece);
             var p: batch.Pass(Tri) = .{
                 .gpa = e.gpa,
                 .io = e.io,
@@ -186,7 +191,7 @@ pub fn Ops(comptime Tri: type) type {
                 .s = s,
                 .m = .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .layers = (&h.layer)[0..1], .mixer = h.mixer, .head = h.draft, .ngram = &e.ngram },
                 .seq = .{ .media = d.media, .conv = &.{}, .state = &.{}, .kc = (&d.kc)[0..1], .vc = (&d.vc)[0..1], .ikc = (&d.ikc)[0..1], .pooled = (&d.pooled)[0..1], .pg = d.pg, .tail = d.kc, .history = &d.unused_history, .cap = d.cap, .scores = score_rows, .kv = d.kv },
-                .hooks = .{ .logits = .none },
+                .hooks = .{ .logits = .none, .qsa_guide_src = guide_src },
             };
             var at: usize = 0;
             while (at < next.len) {
@@ -330,8 +335,13 @@ pub fn Ops(comptime Tri: type) type {
             d.rows = n;
             d.history = seq.history;
             @memcpy(d.ids[0..n], ids);
-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
+            const knobs = @import("cuda_prompt_knobs.zig");
+            const want_guide = knobs.mtpQsaGuide() and seq.media == null and seq.fed >= knobs.mtpQsaMinContext();
+            const guide_dst: u64 = if (want_guide) try d.ensureQsaGuide(o.e.driver) else 0;
+            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits(), .qsa_guide_dst = guide_dst };
             try verifyTail(o, seq, d, ids, hooks, keeps);
+            d.qsa_guide_valid = guide_dst != 0;
+            d.qsa_guide_row = n - 1;
             d.open = keeps;
         }
 
@@ -356,7 +366,11 @@ pub fn Ops(comptime Tri: type) type {
                 d.history = seq.history;
                 @memcpy(d.ids[0..n], ids);
                 if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
+                const knobs = @import("cuda_prompt_knobs.zig");
+                const guide_dst: u64 = if (knobs.mtpQsaGuide() and seq.media == null and seq.fed >= knobs.mtpQsaMinContext()) try d.ensureQsaGuide(o.e.driver) else 0;
+                d.qsa_guide_valid = guide_dst != 0;
+                d.qsa_guide_row = n - 1;
+                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr, .qsa_guide_dst = guide_dst };
             }
             try o.e.windows(Tri, o.tri, wins, out);
             var row0: usize = 0;
@@ -420,6 +434,7 @@ pub fn Ops(comptime Tri: type) type {
             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
             o.e.round_graph.clear();
             if (keep == 0 or keep > d.rows) return error.CannotRewind;
+            if (d.qsa_guide_valid) d.qsa_guide_row = @min(keep - 1, mtp.max_rows - 1);
             if (keep == d.rows) return d.settle(seq);
             if (!d.open) return error.CannotRewind;
             const e = o.e;
