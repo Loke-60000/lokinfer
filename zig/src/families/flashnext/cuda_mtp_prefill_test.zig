@@ -113,6 +113,7 @@ test "Flash Next MTP lean prefill: cache bytes match while attention output pois
     p.s = &s;
     p.k = &k;
     p.stream = .{ .d = &driver, .handle = null };
+    p.hooks.qsa_guide_src = 0;
     p.pos0 = 0;
     p.seq.cap = 4;
     p.seq.media = null;

@@ -263,6 +263,8 @@ stops the start with the variable, the supplied text and the accepted forms.
 | `TF_FLASHNEXT_FACT_ROWS` | Whole row count; default 64; `0` never takes the tiles |
 | `TF_FLASHNEXT_KV_PAGE_TEST` | Whole page size the kernels take: whole blocks of the indexer's ratio up to the window; unset or blank leaves the plain caches |
 | `TF_FLASHNEXT_CONFIDENCE` | Finite number, negative values included; default -0.4, the chain's own stop |
+| `TF_FLASHNEXT_MTP_QSA_GUIDE` | Exactly `0` or `1`; default off. `1` lets a draft past `TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT` tokens attend to the key blocks layer 43 selected in the last verify, plus the 64 newest tokens. Drafts only, so replies are unchanged |
+| `TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT` | Whole token count; default 65536 |
 | `TF_FLASHNEXT_PROMPT` | Exactly `rows` for the rows path; unset or blank keeps the plain path |
 | `TF_FLASHNEXT_DRAFT_HEAD` | Exactly `bf16` or `affine4`; unset or blank is `affine4`, a bf16 language head's draft rows held as 4-bit affine groups of 32. `bf16` keeps the rows as stored. Drafts only, so replies are unchanged |
 

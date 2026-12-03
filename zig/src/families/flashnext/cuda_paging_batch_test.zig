@@ -168,6 +168,7 @@ test "paged grouped prompts: every current attention route receives the sequence
     p.k = &k;
     p.stream = .{ .d = &driver, .handle = null };
     p.lanes = &.{};
+    p.hooks.qsa_guide_src = 0; // unguided: the table reaches every route
     p.pos0 = 0;
     p.seq.cap = 4096;
     p.seq.media = null;
