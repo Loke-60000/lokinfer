@@ -45,6 +45,10 @@ TensorFold is under the Apache License 2.0 ([LICENSE](LICENSE)). MiaAI-Lab's pat
   [DGX Spark recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold). Video input
   (`0005`) is by [chai-md](https://github.com/chai-md).
 - **Patches `0006` to `0018`:** Loke-60000.
+- **Long-context draft guide, expert budget and relaxed acceptance** (`TF_FLASHNEXT_MTP_QSA_GUIDE`,
+  `TENSORFOLD_ULTRAFAST_IDS`): from Alexander Wennerstrøm ([AlexanderYW](https://github.com/AlexanderYW))'s
+  [pull request to MiaAI-Lab's recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96),
+  after Hibana's Ultrafast recipe. Made per request by Loke-60000.
 - **French and German draft lists** for `TF_FLASHNEXT_DRAFT_VOCAB`: from MiaAI-Lab's
   `lang-draft-vocabs` branch, which took them from the language draft vocabularies by Javier
   ([jvr0x](https://github.com/jvr0x)).
